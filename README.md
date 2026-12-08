@@ -6,6 +6,12 @@ The specification is the source of truth. This repository pins it as a git submo
 
 > Status: draft. Hail Core 1.0 is not final, and the API of these crates will change with it. Nothing is published to crates.io yet.
 
+## Conformance
+
+[![Hail Core](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hailprotocol/conformance/main/results/rust-sdk.badge.json)](https://github.com/hailprotocol/conformance/blob/main/results/rust-sdk.md)
+
+The [conformance suite](https://github.com/hailprotocol/conformance) runs a homeserver built on these crates against every Hail Core case over HTTP. Its CI keeps the [latest result](https://github.com/hailprotocol/conformance/blob/main/results/rust-sdk.md) for the SDK commit it pins.
+
 ## Crates
 
 | Crate | What it does |
