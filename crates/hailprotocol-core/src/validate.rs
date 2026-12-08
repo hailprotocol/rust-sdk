@@ -16,7 +16,11 @@ pub struct Invalid {
 
 impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let path = if self.path.is_empty() { "/" } else { &self.path };
+        let path = if self.path.is_empty() {
+            "/"
+        } else {
+            &self.path
+        };
         write!(f, "{path}: {}", self.reason)
     }
 }
@@ -53,7 +57,12 @@ pub fn object<'a>(v: &'a Value, path: &str) -> Result<&'a Map<String, Value>, In
 }
 
 /// The value as an array with a length range.
-pub fn array<'a>(v: &'a Value, path: &str, min: usize, max: usize) -> Result<&'a Vec<Value>, Invalid> {
+pub fn array<'a>(
+    v: &'a Value,
+    path: &str,
+    min: usize,
+    max: usize,
+) -> Result<&'a Vec<Value>, Invalid> {
     let list = v.as_array().ok_or_else(|| Invalid {
         path: path.to_owned(),
         reason: "must be an array".into(),
@@ -173,7 +182,12 @@ pub fn boolean(v: &Value, path: &str) -> Check {
 }
 
 /// Runs `check` on the member if it is present.
-pub fn opt(map: &Map<String, Value>, path: &str, key: &str, check: impl FnOnce(&Value, &str) -> Check) -> Check {
+pub fn opt(
+    map: &Map<String, Value>,
+    path: &str,
+    key: &str,
+    check: impl FnOnce(&Value, &str) -> Check,
+) -> Check {
     match map.get(key) {
         Some(v) => check(v, &at(path, key)),
         None => Ok(()),

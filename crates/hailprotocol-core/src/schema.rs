@@ -10,10 +10,10 @@ use serde_json::{Map, Value};
 
 use crate::EXTENSION_URI;
 use crate::error::ErrorCode;
-use crate::event::PERSISTENT_TYPES;
 use crate::event::EPHEMERAL_TYPES;
+use crate::event::PERSISTENT_TYPES;
 use crate::id::{
-    ConversationId, EventId, GrantId, Handle, HailUri, KeyId, Opaque, PrincipalId, Scope,
+    ConversationId, EventId, GrantId, HailUri, Handle, KeyId, Opaque, PrincipalId, Scope,
     ServerName, SkillId, TaskId, is_reverse_domain,
 };
 use crate::validate::{
@@ -80,7 +80,12 @@ pub fn check_common(def: &str, value: &Value) -> Check {
         "handle" => id(value, p, "a handle", Handle::is_valid),
         "principalId" => id(value, p, "a principal ID", PrincipalId::is_valid),
         "conversationId" => id(value, p, "a conversation ID", ConversationId::is_valid),
-        "conversationAlias" => id(value, p, "a conversation alias", crate::id::ConversationAlias::is_valid),
+        "conversationAlias" => id(
+            value,
+            p,
+            "a conversation alias",
+            crate::id::ConversationAlias::is_valid,
+        ),
         "eventId" => id(value, p, "an event ID", EventId::is_valid),
         "taskId" => id(value, p, "a task ID", TaskId::is_valid),
         "grantId" => id(value, p, "a grant ID", GrantId::is_valid),
@@ -135,7 +140,9 @@ fn ts(v: &Value, p: &str) -> Check {
 }
 
 fn b64url_len(s: &str, n: usize) -> bool {
-    s.len() == n && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    s.len() == n
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 fn b64url_key(v: &Value, p: &str) -> Check {
     string_with(v, p, "43 base64url characters", |s| b64url_len(s, 43))
@@ -168,7 +175,8 @@ fn is_amount(s: &str) -> bool {
         Some((w, f)) => (w, Some(f)),
         None => (s, None),
     };
-    let digits = |t: &str, max: usize| (1..=max).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_digit());
+    let digits =
+        |t: &str, max: usize| (1..=max).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_digit());
     digits(whole, 15) && frac.is_none_or(|f| digits(f, 6))
 }
 
@@ -180,8 +188,18 @@ fn money(v: &Value, p: &str) -> Check {
     let m = object(v, p)?;
     required(m, p, &["amount", "currency"])?;
     only(m, p, &["amount", "currency"])?;
-    string_with(&m["amount"], &at(p, "amount"), "a decimal amount", is_amount)?;
-    string_with(&m["currency"], &at(p, "currency"), "a currency code", is_currency)
+    string_with(
+        &m["amount"],
+        &at(p, "amount"),
+        "a decimal amount",
+        is_amount,
+    )?;
+    string_with(
+        &m["currency"],
+        &at(p, "currency"),
+        "a currency code",
+        is_currency,
+    )
 }
 
 fn chain(v: &Value, p: &str) -> Check {
@@ -274,7 +292,12 @@ pub fn is_event_type(s: &str) -> bool {
 }
 
 fn event_type(v: &Value, p: &str) -> Check {
-    string_with(v, p, "a known core type, a proposal type or a non core type", is_event_type)
+    string_with(
+        v,
+        p,
+        "a known core type, a proposal type or a non core type",
+        is_event_type,
+    )
 }
 
 fn error_code(v: &Value, p: &str) -> Check {
@@ -326,8 +349,12 @@ fn content_for(event_type: &str, v: &Value, p: &str) -> Check {
             }
             opt(m, p, "name", str_max(255))?;
             opt(m, p, "topic", str_max(1024))?;
-            opt(m, p, "joinRule", |v, p| one_of(v, p, &["invite", "knock", "open"]))?;
-            opt(m, p, "historyVisibility", |v, p| one_of(v, p, &["joined", "shared"]))
+            opt(m, p, "joinRule", |v, p| {
+                one_of(v, p, &["invite", "knock", "open"])
+            })?;
+            opt(m, p, "historyVisibility", |v, p| {
+                one_of(v, p, &["joined", "shared"])
+            })
         }
         "hail.conversation.tombstone" => {
             required(m, p, &["successor"])?;
@@ -336,7 +363,11 @@ fn content_for(event_type: &str, v: &Value, p: &str) -> Check {
         }
         "hail.member" => {
             required(m, p, &["membership", "principal"])?;
-            one_of(&m["membership"], &at(p, "membership"), &["invite", "join", "leave", "remove"])?;
+            one_of(
+                &m["membership"],
+                &at(p, "membership"),
+                &["invite", "join", "leave", "remove"],
+            )?;
             principal(&m["principal"], &at(p, "principal"))?;
             opt(m, p, "reason", str_max(1024))
         }
@@ -377,12 +408,17 @@ fn content_for(event_type: &str, v: &Value, p: &str) -> Check {
                     "TASK_STATE_AUTH_REQUIRED",
                 ],
             )?;
-            opt(m, p, "reason", |v, p| one_of(v, p, &["ownerApproval", "grantMissing", "budget"]))?;
+            opt(m, p, "reason", |v, p| {
+                one_of(v, p, &["ownerApproval", "grantMissing", "budget"])
+            })?;
             opt(m, p, "message", parts)?;
             let auth = m["state"] == "TASK_STATE_AUTH_REQUIRED";
             match (auth, m.contains_key("reason")) {
                 (true, false) => fail(p, "TASK_STATE_AUTH_REQUIRED needs a reason"),
-                (false, true) => fail(&at(p, "reason"), "only TASK_STATE_AUTH_REQUIRED has a reason"),
+                (false, true) => fail(
+                    &at(p, "reason"),
+                    "only TASK_STATE_AUTH_REQUIRED has a reason",
+                ),
                 _ => Ok(()),
             }
         }
@@ -420,14 +456,24 @@ fn envelope<'a>(v: &'a Value, p: &str) -> Result<&'a Map<String, Value>, Invalid
     required(
         m,
         p,
-        &["type", "conversation", "sender", "originTs", "content", "hashes", "signatures"],
+        &[
+            "type",
+            "conversation",
+            "sender",
+            "originTs",
+            "content",
+            "hashes",
+            "signatures",
+        ],
     )?;
     event_type(&m["type"], &at(p, "type"))?;
     conversation_id(&m["conversation"], &at(p, "conversation"))?;
     principal(&m["sender"], &at(p, "sender"))?;
     opt(m, p, "onBehalfOf", principal)?;
     ts(&m["originTs"], &at(p, "originTs"))?;
-    opt(m, p, "depth", |v, p| integer(v, p, 0, i128::MAX).map(|_| ()))?;
+    opt(m, p, "depth", |v, p| {
+        integer(v, p, 0, i128::MAX).map(|_| ())
+    })?;
     let cp = at(p, "content");
     object(&m["content"], &cp)?;
     opt(m, p, "chain", chain)?;
@@ -452,7 +498,11 @@ fn envelope<'a>(v: &'a Value, p: &str) -> Result<&'a Map<String, Value>, Invalid
 pub fn event(v: &Value, p: &str) -> Check {
     let m = envelope(v, p)?;
     required(m, p, &["depth", "eventId"])?;
-    required(m["signatures"].as_object().expect("checked"), &at(p, "signatures"), &["origin", "host"])
+    required(
+        m["signatures"].as_object().expect("checked"),
+        &at(p, "signatures"),
+        &["origin", "host"],
+    )
 }
 
 /// `proposed-event.json`: an event before sequencing.
@@ -464,7 +514,10 @@ pub fn proposed_event(v: &Value, p: &str) -> Check {
         }
     }
     if m["signatures"].get("host").is_some() {
-        return fail(&at(&at(p, "signatures"), "host"), "a proposed event has no host signature");
+        return fail(
+            &at(&at(p, "signatures"), "host"),
+            "a proposed event has no host signature",
+        );
     }
     Ok(())
 }
@@ -487,7 +540,9 @@ pub fn ephemeral(v: &Value, p: &str) -> Check {
         Some("hail.typing") => {
             required(c, &cp, &["typing"])?;
             boolean(&c["typing"], &at(&cp, "typing"))?;
-            opt(c, &cp, "timeoutMs", |v, p| integer(v, p, 0, 30_000).map(|_| ()))
+            opt(c, &cp, "timeoutMs", |v, p| {
+                integer(v, p, 0, 30_000).map(|_| ())
+            })
         }
         Some("hail.task.progress") => {
             required(c, &cp, &["taskId"])?;
@@ -577,8 +632,19 @@ pub fn conversation_state(v: &Value, p: &str) -> Check {
 /// `knock.json`.
 pub fn knock(v: &Value, p: &str) -> Check {
     let m = object(v, p)?;
-    let keys = ["from", "to", "onBehalfOf", "reason", "requestedScopes", "expiresTs"];
-    required(m, p, &["from", "to", "reason", "requestedScopes", "expiresTs"])?;
+    let keys = [
+        "from",
+        "to",
+        "onBehalfOf",
+        "reason",
+        "requestedScopes",
+        "expiresTs",
+    ];
+    required(
+        m,
+        p,
+        &["from", "to", "reason", "requestedScopes", "expiresTs"],
+    )?;
     only(m, p, &keys)?;
     principal(&m["from"], &at(p, "from"))?;
     principal(&m["to"], &at(p, "to"))?;
@@ -596,12 +662,25 @@ pub fn knock(v: &Value, p: &str) -> Check {
 /// `knock-status.json`.
 pub fn knock_status(v: &Value, p: &str) -> Check {
     let m = object(v, p)?;
-    let keys = ["knockId", "status", "answer", "grantId", "grantedScopes", "conversation"];
+    let keys = [
+        "knockId",
+        "status",
+        "answer",
+        "grantId",
+        "grantedScopes",
+        "conversation",
+    ];
     required(m, p, &["knockId", "status"])?;
     only(m, p, &keys)?;
     opaque(&m["knockId"], &at(p, "knockId"))?;
-    one_of(&m["status"], &at(p, "status"), &["pending", "accepted", "declined", "expired"])?;
-    opt(m, p, "answer", |v, p| one_of(v, p, &["accept", "acceptModified", "acceptOnce", "decline"]))?;
+    one_of(
+        &m["status"],
+        &at(p, "status"),
+        &["pending", "accepted", "declined", "expired"],
+    )?;
+    opt(m, p, "answer", |v, p| {
+        one_of(v, p, &["accept", "acceptModified", "acceptOnce", "decline"])
+    })?;
     opt(m, p, "grantId", grant_id)?;
     opt(m, p, "grantedScopes", |v, p| {
         let list = array(v, p, 0, usize::MAX)?;
@@ -616,7 +695,11 @@ pub fn knock_status(v: &Value, p: &str) -> Check {
     match m["status"].as_str() {
         Some("accepted") => {
             required(m, p, &["answer", "grantedScopes"])?;
-            one_of(&m["answer"], &at(p, "answer"), &["accept", "acceptModified", "acceptOnce"])
+            one_of(
+                &m["answer"],
+                &at(p, "answer"),
+                &["accept", "acceptModified", "acceptOnce"],
+            )
         }
         Some("declined") => {
             opt(m, p, "answer", |v, p| one_of(v, p, &["decline"]))?;
@@ -661,7 +744,18 @@ fn is_tz(s: &str) -> bool {
 /// `grant.json`.
 pub fn grant(v: &Value, p: &str) -> Check {
     let m = object(v, p)?;
-    required(m, p, &["grantId", "issuer", "grantee", "agent", "scopes", "createdTs"])?;
+    required(
+        m,
+        p,
+        &[
+            "grantId",
+            "issuer",
+            "grantee",
+            "agent",
+            "scopes",
+            "createdTs",
+        ],
+    )?;
     grant_id(&m["grantId"], &at(p, "grantId"))?;
     principal(&m["issuer"], &at(p, "issuer"))?;
     principal(&m["grantee"], &at(p, "grantee"))?;
@@ -673,24 +767,46 @@ pub fn grant(v: &Value, p: &str) -> Check {
         required(o, &ip, &["scope", "approval"])?;
         only(o, &ip, &["scope", "approval"])?;
         scope(&o["scope"], &at(&ip, "scope"))?;
-        one_of(&o["approval"], &at(&ip, "approval"), &["auto", "ask", "notify"])?;
+        one_of(
+            &o["approval"],
+            &at(&ip, "approval"),
+            &["auto", "ask", "notify"],
+        )?;
     }
     opt(m, p, "constraints", |v, p| {
         let c = object(v, p)?;
         only(
             c,
             p,
-            &["expiresTs", "maxTasksPerDay", "maxTurnsPerConversation", "maxCost", "activeHours"],
+            &[
+                "expiresTs",
+                "maxTasksPerDay",
+                "maxTurnsPerConversation",
+                "maxCost",
+                "activeHours",
+            ],
         )?;
         opt(c, p, "expiresTs", ts)?;
         opt(c, p, "maxTasksPerDay", ts)?;
-        opt(c, p, "maxTurnsPerConversation", |v, p| integer(v, p, 1, 30).map(|_| ()))?;
+        opt(c, p, "maxTurnsPerConversation", |v, p| {
+            integer(v, p, 1, 30).map(|_| ())
+        })?;
         opt(c, p, "maxCost", |v, p| {
             let o = object(v, p)?;
             required(o, p, &["amount", "currency", "per"])?;
             only(o, p, &["amount", "currency", "per"])?;
-            string_with(&o["amount"], &at(p, "amount"), "a decimal amount", is_amount)?;
-            string_with(&o["currency"], &at(p, "currency"), "a currency code", is_currency)?;
+            string_with(
+                &o["amount"],
+                &at(p, "amount"),
+                "a decimal amount",
+                is_amount,
+            )?;
+            string_with(
+                &o["currency"],
+                &at(p, "currency"),
+                "a currency code",
+                is_currency,
+            )?;
             one_of(&o["per"], &at(p, "per"), &["task", "day", "month"])
         })?;
         opt(c, p, "activeHours", |v, p| {
@@ -724,7 +840,11 @@ fn key_map(v: &Value, p: &str, min: usize, each: impl Fn(&Value, &str) -> Check)
 /// `keys.json`.
 pub fn keys(v: &Value, p: &str) -> Check {
     let m = object(v, p)?;
-    required(m, p, &["serverName", "verifyKeys", "validUntilTs", "signatures"])?;
+    required(
+        m,
+        p,
+        &["serverName", "verifyKeys", "validUntilTs", "signatures"],
+    )?;
     server_name(&m["serverName"], &at(p, "serverName"))?;
     key_map(&m["verifyKeys"], &at(p, "verifyKeys"), 1, |v, p| {
         let o = object(v, p)?;
@@ -755,13 +875,24 @@ pub fn resolve(v: &Value, p: &str) -> Check {
     handle(&m["handle"], &at(p, "handle"))?;
     principal(&m["principalId"], &at(p, "principalId"))?;
     one_of(&m["kind"], &at(p, "kind"), &["person", "agent", "service"])?;
-    string_with(&m["cardUrl"], &at(p, "cardUrl"), "an https URL", |s| s.starts_with("https://"))
+    string_with(&m["cardUrl"], &at(p, "cardUrl"), "an https URL", |s| {
+        s.starts_with("https://")
+    })
 }
 
 /// `server.json`.
 pub fn server(v: &Value, p: &str) -> Check {
     let m = object(v, p)?;
-    required(m, p, &["serverName", "software", "specVersions", "conversationVersions"])?;
+    required(
+        m,
+        p,
+        &[
+            "serverName",
+            "software",
+            "specVersions",
+            "conversationVersions",
+        ],
+    )?;
     server_name(&m["serverName"], &at(p, "serverName"))?;
     let sp = at(p, "software");
     let s = object(&m["software"], &sp)?;
@@ -770,13 +901,20 @@ pub fn server(v: &Value, p: &str) -> Check {
     str_any(&s["version"], &at(&sp, "version"))?;
     let digits = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit());
     let vp = at(p, "specVersions");
-    for (i, item) in array(&m["specVersions"], &vp, 1, usize::MAX)?.iter().enumerate() {
+    for (i, item) in array(&m["specVersions"], &vp, 1, usize::MAX)?
+        .iter()
+        .enumerate()
+    {
         string_with(item, &idx(&vp, i), "MAJOR.MINOR", |s| {
-            s.split_once('.').is_some_and(|(a, b)| digits(a) && digits(b))
+            s.split_once('.')
+                .is_some_and(|(a, b)| digits(a) && digits(b))
         })?;
     }
     let cp = at(p, "conversationVersions");
-    for (i, item) in array(&m["conversationVersions"], &cp, 1, usize::MAX)?.iter().enumerate() {
+    for (i, item) in array(&m["conversationVersions"], &cp, 1, usize::MAX)?
+        .iter()
+        .enumerate()
+    {
         string_with(item, &idx(&cp, i), "digits", digits)?;
     }
     opt(m, p, "extensions", |v, p| {
@@ -810,10 +948,18 @@ pub fn card_extension(v: &Value, p: &str) -> Check {
     opt(m, p, "required", boolean)?;
     let pp = at(p, "params");
     let params = object(&m["params"], &pp)?;
-    required(params, &pp, &["principalId", "handle", "kind", "contactPolicy"])?;
+    required(
+        params,
+        &pp,
+        &["principalId", "handle", "kind", "contactPolicy"],
+    )?;
     principal(&params["principalId"], &at(&pp, "principalId"))?;
     handle(&params["handle"], &at(&pp, "handle"))?;
-    one_of(&params["kind"], &at(&pp, "kind"), &["person", "agent", "service"])?;
+    one_of(
+        &params["kind"],
+        &at(&pp, "kind"),
+        &["person", "agent", "service"],
+    )?;
     opt(params, &pp, "owner", principal)?;
     one_of(
         &params["contactPolicy"],
@@ -828,7 +974,9 @@ pub fn card_extension(v: &Value, p: &str) -> Check {
         }
         Ok(())
     })?;
-    opt(params, &pp, "badge", |v, p| one_of(v, p, &["verified", "card-only", "local"]))?;
+    opt(params, &pp, "badge", |v, p| {
+        one_of(v, p, &["verified", "card-only", "local"])
+    })?;
     if params["kind"] == "agent" {
         required(params, &pp, &["owner"])?;
     }
@@ -856,7 +1004,10 @@ pub fn agent_card(v: &Value, p: &str) -> Check {
         str_any(&m[key], &at(p, key))?;
     }
     let ip = at(p, "supportedInterfaces");
-    for (i, item) in array(&m["supportedInterfaces"], &ip, 1, usize::MAX)?.iter().enumerate() {
+    for (i, item) in array(&m["supportedInterfaces"], &ip, 1, usize::MAX)?
+        .iter()
+        .enumerate()
+    {
         let ep = idx(&ip, i);
         let o = object(item, &ep)?;
         required(o, &ep, &["url", "protocolBinding", "protocolVersion"])?;
@@ -889,7 +1040,11 @@ pub fn agent_card(v: &Value, p: &str) -> Check {
         str_list(&o["tags"], &at(&ep, "tags"))?;
     }
     opt(m, p, "signatures", |v, p| {
-        let b64 = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+        let b64 = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        };
         for (i, item) in array(v, p, 0, usize::MAX)?.iter().enumerate() {
             let ep = idx(p, i);
             let o = object(item, &ep)?;

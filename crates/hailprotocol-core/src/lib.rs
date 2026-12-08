@@ -25,7 +25,7 @@ pub use chain::{Chain, ChainError};
 pub use error::{ErrorBody, ErrorCode};
 pub use event::{Event, EventError, Role};
 pub use id::{
-    ConversationAlias, ConversationId, EventId, GrantId, Handle, HailUri, IdError, KeyId, KeyRef,
+    ConversationAlias, ConversationId, EventId, GrantId, HailUri, Handle, IdError, KeyId, KeyRef,
     Opaque, PrincipalId, Scope, ServerName, SkillId, TaskId,
 };
 pub use keys::{KeyProblem, ServerKeys, SigningKey};

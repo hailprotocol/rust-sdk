@@ -13,9 +13,7 @@ use serde_json::{Map, Value};
 
 use crate::error::ErrorBody;
 use crate::event::Event;
-use crate::id::{
-    ConversationId, EventId, GrantId, Handle, Opaque, PrincipalId, Scope, ServerName,
-};
+use crate::id::{ConversationId, EventId, GrantId, Handle, Opaque, PrincipalId, Scope, ServerName};
 
 /// `GET /.well-known/hail/server`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,0 +1,768 @@
+//! Two homeservers in one process: `ara.ax` serves its API on its own name,
+//! `example.com` delegates to `hail.example.com` with a well-known file.
+//! The agents of krisamin and jeamxn find each other, knock, get a grant,
+//! talk in a direct conversation and run one task with owner approval.
+
+use std::sync::Arc;
+
+use hailprotocol_client::{Clock, Http, HttpRequest, HttpResponse, ManualClock};
+use hailprotocol_core::chain::Chain;
+use hailprotocol_core::content::{self, Artifact, AuthReason, Part, TaskState, TaskStatus};
+use hailprotocol_core::keys::SigningKey;
+use hailprotocol_core::wire::{Approval, ContactPolicy, KnockAnswer, KnockState, PrincipalKind};
+use hailprotocol_core::{
+    ConversationId, ErrorBody, ErrorCode, FEDERATION_PREFIX, Handle, KeyId, PrincipalId, Scope,
+    ServerName, SkillId,
+};
+use hailprotocol_server::{
+    Agent, BlockTarget, Config, Homeserver, MemoryNet, MemoryStore, OwnerAnswer, SkillDef,
+    TaskInput, TaskOutput, router, well_known_router,
+};
+use hailprotocol_signature::{Window, sign_with};
+
+const T0: u64 = 1_796_709_545_000;
+const SKILL: &str = "schedule.find-time";
+
+fn name(s: &str) -> ServerName {
+    ServerName::parse(s).unwrap()
+}
+
+fn key(server: &str, id: &str) -> SigningKey {
+    SigningKey::test_key(
+        name(server),
+        KeyId::parse(id).unwrap(),
+        &format!("hailprotocol test vector key: {server} {id}"),
+    )
+}
+
+struct Scheduler;
+
+impl Agent for Scheduler {
+    fn perform(&self, task: &TaskInput) -> TaskOutput {
+        let asked = task
+            .input
+            .iter()
+            .filter_map(|p| p.text.clone())
+            .collect::<Vec<_>>()
+            .join(" ");
+        TaskOutput {
+            artifacts: vec![Artifact {
+                artifact_id: "slot-1".into(),
+                name: Some("Proposed slot".into()),
+                description: None,
+                parts: vec![Part::text(format!(
+                    "Tuesday 15:00 works. You asked: {asked}"
+                ))],
+                metadata: None,
+                extensions: None,
+                extra: Default::default(),
+            }],
+            state: TaskState::Completed,
+            message: Some(vec![Part::text("Done.")]),
+        }
+    }
+}
+
+struct World {
+    net: Arc<MemoryNet>,
+    clock: Arc<ManualClock>,
+    ara: Arc<Homeserver>,
+    example: Arc<Homeserver>,
+    krisamin: PrincipalId,
+    krisamin_agent: PrincipalId,
+    jeamxn: PrincipalId,
+    jeamxn_agent: PrincipalId,
+}
+
+fn world() -> World {
+    let net = Arc::new(MemoryNet::new());
+    let clock = ManualClock::new(T0);
+    let http: Arc<dyn Http> = net.clone();
+    let c: Arc<dyn Clock> = clock.clone();
+
+    let mut ara_config = Config::new(name("ara.ax"), "ara.ax", key("ara.ax", "ed25519:2026a"));
+    // The 2025 key retired an hour before the test starts.
+    ara_config.old_keys = vec![(key("ara.ax", "ed25519:2025a"), T0 - 3_600_000)];
+    let ara = Homeserver::new(
+        ara_config,
+        Arc::new(MemoryStore::new()),
+        http.clone(),
+        net.clone(),
+        c.clone(),
+    );
+    let example_config = Config::new(
+        name("example.com"),
+        "hail.example.com",
+        key("example.com", "ed25519:2026a"),
+    );
+    let example = Homeserver::new(
+        example_config,
+        Arc::new(MemoryStore::new()),
+        http,
+        net.clone(),
+        c,
+    );
+
+    net.serve("ara.ax", "34.64.10.1", router(ara.clone()));
+    net.serve(
+        "example.com",
+        "34.64.20.1",
+        well_known_router(example.clone()),
+    );
+    net.serve("hail.example.com", "34.64.20.2", router(example.clone()));
+
+    let krisamin = ara.create_person("krisamin", "krisamin");
+    let krisamin_agent = ara.create_agent(
+        "krisamin.assistant",
+        &krisamin,
+        "Assistant of krisamin",
+        vec![],
+    );
+    let jeamxn = example.create_person("jeamxn", "jeamxn");
+    let jeamxn_agent = example.create_agent(
+        "jeamxn.assistant",
+        &jeamxn,
+        "Assistant of jeamxn",
+        vec![SkillDef {
+            id: SkillId::parse(SKILL).unwrap(),
+            name: "Find a meeting time".into(),
+            description: "Finds a free slot in the calendar of jeamxn.".into(),
+            tags: vec!["calendar".into()],
+        }],
+    );
+    example.set_agent(&jeamxn_agent, Arc::new(Scheduler));
+    // The owner opens the agent to knocks.
+    example
+        .set_contact_policy(&jeamxn, &jeamxn_agent, ContactPolicy::Knock, vec![])
+        .unwrap();
+    World {
+        net,
+        clock,
+        ara,
+        example,
+        krisamin,
+        krisamin_agent,
+        jeamxn,
+        jeamxn_agent,
+    }
+}
+
+fn skill_scope() -> Scope {
+    Scope::parse(format!("skill:{SKILL}")).unwrap()
+}
+
+/// Resolve, knock and accept: returns the grant and the direct conversation.
+async fn connect(w: &World, approval: Approval) -> (hailprotocol_core::GrantId, ConversationId) {
+    let handle = Handle::parse("@jeamxn.assistant:example.com").unwrap();
+    let resolved = w.ara.client().resolve(&handle).await.unwrap();
+    assert_eq!(resolved.principal_id, w.jeamxn_agent);
+    assert_eq!(resolved.kind, PrincipalKind::Agent);
+    let (_, params) = w.ara.client().card(&resolved.principal_id).await.unwrap();
+    assert_eq!(params.owner.as_ref(), Some(&w.jeamxn));
+
+    let status = w
+        .ara
+        .knock(
+            &w.krisamin_agent,
+            &resolved.principal_id,
+            "krisamin wants to find a meeting time.",
+            vec![skill_scope()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.status, KnockState::Pending);
+
+    let inbox = w.example.pending_knocks(&w.jeamxn);
+    assert_eq!(inbox.len(), 1);
+    w.example
+        .answer_knock(&w.jeamxn, &inbox[0].id, OwnerAnswer::accept(approval))
+        .await
+        .unwrap();
+
+    let status = w
+        .ara
+        .client()
+        .knock_status(&name("example.com"), &status.knock_id)
+        .await
+        .unwrap();
+    assert_eq!(status.status, KnockState::Accepted);
+    assert_eq!(status.answer, Some(KnockAnswer::Accept));
+    assert_eq!(status.granted_scopes, Some(vec![skill_scope()]));
+    let conversation = status.conversation.unwrap();
+    assert_eq!(conversation.server_name(), name("example.com"));
+
+    // The invite reached ara.ax; the agent joins through the host.
+    let copy = w.ara.conversation(&conversation).expect("participant copy");
+    assert!(copy.is_invited(&w.krisamin_agent));
+    w.ara.join(&w.krisamin_agent, &conversation).await.unwrap();
+    (status.grant_id.unwrap(), conversation)
+}
+
+fn chain(w: &World) -> Chain {
+    Chain::start(w.krisamin.clone(), w.krisamin_agent.clone())
+}
+
+fn statuses(hs: &Homeserver, conv: &ConversationId) -> Vec<TaskStatus> {
+    hs.conversation(conv)
+        .unwrap()
+        .events
+        .iter()
+        .filter(|e| e.event_type() == "hail.task.status")
+        .filter_map(content::from_event::<TaskStatus>)
+        .collect()
+}
+
+fn code(e: &hailprotocol_server::Error) -> ErrorCode {
+    e.code()
+        .cloned()
+        .unwrap_or_else(|| panic!("no Hail code: {e}"))
+}
+
+#[tokio::test]
+async fn knock_grant_and_task_with_owner_approval() {
+    let w = world();
+    let (grant_id, conv) = connect(&w, Approval::Ask).await;
+
+    // Discovery went through the well-known file of example.com.
+    let target = w
+        .ara
+        .client()
+        .discovery()
+        .locate(&name("example.com"))
+        .await
+        .unwrap();
+    assert_eq!(target.host, "hail.example.com");
+    assert!(
+        w.net
+            .log()
+            .iter()
+            .any(|l| l == "GET https://example.com/.well-known/hail/server")
+    );
+
+    w.ara
+        .send_text(&w.krisamin_agent, &conv, "Hello from krisamin's assistant.")
+        .await
+        .unwrap();
+    let (task_id, sent) = w
+        .ara
+        .request_task(
+            &w.krisamin_agent,
+            &conv,
+            &SkillId::parse(SKILL).unwrap(),
+            vec![Part::text("30 minutes next Tuesday afternoon.")],
+            Some(grant_id),
+            None,
+            Some(&chain(&w)),
+        )
+        .await;
+    sent.unwrap();
+
+    // The grant says ask: the task waits for jeamxn.
+    let st = statuses(&w.ara, &conv);
+    assert_eq!(st.len(), 1, "{st:?}");
+    assert_eq!(st[0].state, TaskState::AuthRequired);
+    assert_eq!(st[0].reason, Some(AuthReason::OwnerApproval));
+    assert_eq!(
+        w.example.pending_approvals(&w.jeamxn),
+        vec![task_id.clone()]
+    );
+    // Nobody else can approve.
+    assert!(
+        w.example
+            .approve_task(&w.jeamxn_agent, &task_id)
+            .await
+            .is_err()
+    );
+
+    w.example.approve_task(&w.jeamxn, &task_id).await.unwrap();
+
+    let states: Vec<TaskState> = statuses(&w.ara, &conv)
+        .into_iter()
+        .map(|s| s.state)
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            TaskState::AuthRequired,
+            TaskState::Working,
+            TaskState::Completed
+        ]
+    );
+    let host = w.example.conversation(&conv).unwrap();
+    let copy = w.ara.conversation(&conv).unwrap();
+    assert_eq!(
+        host.events, copy.events,
+        "participant copy equals the host log"
+    );
+    let artifact = copy
+        .events
+        .iter()
+        .find(|e| e.event_type() == "hail.task.artifact")
+        .expect("artifact");
+    let art: content::TaskArtifact = content::from_event(artifact).unwrap();
+    assert!(
+        art.artifact.parts[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .starts_with("Tuesday 15:00")
+    );
+    assert_eq!(host.tasks[&task_id].state, TaskState::Completed);
+
+    // Depths have no gaps and every event verifies on its own.
+    for (i, ev) in copy.events.iter().enumerate() {
+        assert_eq!(ev.depth(), Some(i as u64));
+        hailprotocol_core::schema::event(&ev.to_value(), "").unwrap();
+    }
+    // Every request crossed the network signed, and nothing failed on the way.
+    assert!(
+        w.ara.delivery_failures().is_empty(),
+        "{:?}",
+        w.ara.delivery_failures()
+    );
+    assert!(
+        w.example.delivery_failures().is_empty(),
+        "{:?}",
+        w.example.delivery_failures()
+    );
+
+    // The history endpoint pages the same log.
+    let page = w.ara.client().events(&conv, 0, 3).await.unwrap();
+    assert_eq!(page.events.len(), 3);
+    assert_eq!(page.next, Some(3));
+    let state = w.ara.client().state(&conv).await.unwrap();
+    assert_eq!(state.depth, host.next_depth() - 1);
+}
+
+#[tokio::test]
+async fn auto_grant_runs_at_once_and_terminal_state_is_final() {
+    let w = world();
+    let (grant_id, conv) = connect(&w, Approval::Auto).await;
+    let skill = SkillId::parse(SKILL).unwrap();
+    let (task_id, sent) = w
+        .ara
+        .request_task(
+            &w.krisamin_agent,
+            &conv,
+            &skill,
+            vec![Part::text("Friday?")],
+            Some(grant_id),
+            None,
+            Some(&chain(&w)),
+        )
+        .await;
+    sent.unwrap();
+    let states: Vec<TaskState> = statuses(&w.ara, &conv)
+        .into_iter()
+        .map(|s| s.state)
+        .collect();
+    assert_eq!(states, vec![TaskState::Working, TaskState::Completed]);
+    // Only the performer may report, and not after a terminal state.
+    let late = TaskStatus {
+        task_id,
+        state: TaskState::Working,
+        reason: None,
+        message: None,
+        extra: Default::default(),
+    };
+    let err = w
+        .ara
+        .send_event(
+            &w.krisamin_agent,
+            &conv,
+            "hail.task.status",
+            content::to_content(&late),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Forbidden);
+}
+
+// ---- negative tests --------------------------------------------------------
+
+async fn raw(
+    net: &MemoryNet,
+    method: &str,
+    url: &str,
+    body: &[u8],
+    headers: Vec<(String, String)>,
+) -> HttpResponse {
+    net.send(HttpRequest {
+        method: method.into(),
+        url: url.into(),
+        headers,
+        body: body.to_vec(),
+    })
+    .await
+    .unwrap()
+}
+
+fn error_code(answer: &HttpResponse) -> ErrorCode {
+    serde_json::from_slice::<ErrorBody>(&answer.body)
+        .unwrap()
+        .code
+}
+
+const RESOLVE: &str =
+    "https://hail.example.com/_hail/federation/v1/resolve/%40jeamxn.assistant%3Aexample.com";
+
+fn signed_resolve(
+    w: &World,
+    signer: &SigningKey,
+    destination: &str,
+    nonce: &str,
+) -> Vec<(String, String)> {
+    let now = w.clock.now_ms() / 1000;
+    sign_with(
+        signer,
+        "GET",
+        RESOLVE,
+        &name(destination),
+        b"",
+        Window {
+            created: now,
+            expires: now + 300,
+            nonce,
+        },
+    )
+    .pairs()
+    .iter()
+    .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+    .collect()
+}
+
+#[tokio::test]
+async fn request_signature_failures_answer_401() {
+    let w = world();
+    let good = key("ara.ax", "ed25519:2026a");
+
+    // Baseline: a correct request passes.
+    let h = signed_resolve(&w, &good, "example.com", "nonce-baseline-0001");
+    let ok = raw(&w.net, "GET", RESOLVE, b"", h.clone()).await;
+    assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+
+    // Replayed nonce.
+    let replay = raw(&w.net, "GET", RESOLVE, b"", h).await;
+    assert_eq!(
+        (replay.status, error_code(&replay)),
+        (401, ErrorCode::Unauthorized)
+    );
+
+    // Broken signature: one byte of the signature changed.
+    let mut h = signed_resolve(&w, &good, "example.com", "nonce-broken-00001");
+    let sig = h.iter_mut().find(|(n, _)| n == "Signature").unwrap();
+    let flipped = if sig.1.as_bytes()[8] == b'A' {
+        'B'
+    } else {
+        'A'
+    };
+    sig.1.replace_range(8..9, &flipped.to_string());
+    let broken = raw(&w.net, "GET", RESOLVE, b"", h).await;
+    assert_eq!(
+        (broken.status, error_code(&broken)),
+        (401, ErrorCode::Unauthorized)
+    );
+    assert!(String::from_utf8_lossy(&broken.body).contains("step 8"));
+
+    // Expired key: the 2025 key retired before this request was made.
+    let old = key("ara.ax", "ed25519:2025a");
+    let h = signed_resolve(&w, &old, "example.com", "nonce-oldkey-00001");
+    let expired = raw(&w.net, "GET", RESOLVE, b"", h).await;
+    assert_eq!(
+        (expired.status, error_code(&expired)),
+        (401, ErrorCode::Unauthorized)
+    );
+    assert!(String::from_utf8_lossy(&expired.body).contains("step 7"));
+
+    // Destination names another server.
+    let h = signed_resolve(&w, &good, "other.example", "nonce-dest-0000001");
+    let wrong = raw(&w.net, "GET", RESOLVE, b"", h).await;
+    assert_eq!(
+        (wrong.status, error_code(&wrong)),
+        (401, ErrorCode::Unauthorized)
+    );
+    assert!(String::from_utf8_lossy(&wrong.body).contains("step 3"));
+
+    // A forged request with someone else's nonce did not burn it.
+    let h = signed_resolve(&w, &good, "example.com", "nonce-broken-00001");
+    assert_eq!(raw(&w.net, "GET", RESOLVE, b"", h).await.status, 200);
+}
+
+#[tokio::test]
+async fn owner_policy_hides_the_agent() {
+    let w = world();
+    let hidden = w
+        .example
+        .create_agent("jeamxn.private", &w.jeamxn, "Private assistant", vec![]);
+    let handle = Handle::parse("@jeamxn.private:example.com").unwrap();
+    let err = w.ara.client().resolve(&handle).await.unwrap_err();
+    assert_eq!(err.code(), Some(&ErrorCode::NotFound));
+    // Hidden looks exactly like missing.
+    let missing = w
+        .ara
+        .client()
+        .resolve(&Handle::parse("@nobody:example.com").unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err, missing);
+    // Knocks on it get the same 404.
+    let err = w
+        .ara
+        .knock(&w.krisamin_agent, &hidden, "hello", vec![skill_scope()])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+}
+
+fn deep_chain(w: &World, hops: usize, repeat: bool) -> Chain {
+    let mut c = chain(w);
+    for i in 1..hops {
+        let next = if repeat && i == hops - 1 {
+            w.krisamin_agent.clone()
+        } else {
+            PrincipalId::generate(&name("ara.ax"), T0 + i as u64)
+        };
+        c = c.extend(next);
+    }
+    c
+}
+
+#[tokio::test]
+async fn chain_limits() {
+    let w = world();
+    let (grant_id, conv) = connect(&w, Approval::Auto).await;
+    let skill = SkillId::parse(SKILL).unwrap();
+    let ask = |c: Chain| {
+        let w = &w;
+        let skill = skill.clone();
+        let grant = grant_id.clone();
+        let conv = conv.clone();
+        async move {
+            w.ara
+                .request_task(
+                    &w.krisamin_agent,
+                    &conv,
+                    &skill,
+                    vec![Part::text("x")],
+                    Some(grant),
+                    None,
+                    Some(&c),
+                )
+                .await
+                .1
+        }
+    };
+    // Four hops are fine.
+    ask(deep_chain(&w, 4, false)).await.unwrap();
+    // Five hops.
+    let err = ask(deep_chain(&w, 5, false)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::ChainTooDeep);
+    // A principal twice in via.
+    let err = ask(deep_chain(&w, 3, true)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::ChainTooDeep);
+}
+
+#[tokio::test]
+async fn revoked_grant_stops_tasks() {
+    let w = world();
+    let (grant_id, conv) = connect(&w, Approval::Auto).await;
+    w.example.revoke_grant(&w.jeamxn, &grant_id).await.unwrap();
+    let skill = SkillId::parse(SKILL).unwrap();
+    let (_, sent) = w
+        .ara
+        .request_task(
+            &w.krisamin_agent,
+            &conv,
+            &skill,
+            vec![Part::text("x")],
+            Some(grant_id),
+            None,
+            Some(&chain(&w)),
+        )
+        .await;
+    assert_eq!(code(&sent.unwrap_err()), ErrorCode::GrantRequired);
+    // Messages still pass: the conversation stays, the grant is gone.
+    w.ara
+        .send_text(&w.krisamin_agent, &conv, "ok, no more tasks")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn revoking_cancels_a_waiting_task() {
+    let w = world();
+    let (grant_id, conv) = connect(&w, Approval::Ask).await;
+    let skill = SkillId::parse(SKILL).unwrap();
+    let (_, sent) = w
+        .ara
+        .request_task(
+            &w.krisamin_agent,
+            &conv,
+            &skill,
+            vec![Part::text("x")],
+            Some(grant_id.clone()),
+            None,
+            Some(&chain(&w)),
+        )
+        .await;
+    sent.unwrap();
+    w.example.revoke_grant(&w.jeamxn, &grant_id).await.unwrap();
+    let states: Vec<TaskState> = statuses(&w.ara, &conv)
+        .into_iter()
+        .map(|s| s.state)
+        .collect();
+    assert_eq!(states, vec![TaskState::AuthRequired, TaskState::Canceled]);
+}
+
+#[tokio::test]
+async fn blocked_sender_is_dropped_silently() {
+    let w = world();
+    let (_, conv) = connect(&w, Approval::Auto).await;
+    let before = w.example.conversation(&conv).unwrap().events.len();
+    w.example
+        .block(&w.jeamxn, BlockTarget::Principal(w.krisamin_agent.clone()));
+    // The sender sees a normal success answer with an event ID.
+    let id = w
+        .ara
+        .send_text(&w.krisamin_agent, &conv, "are you there?")
+        .await
+        .unwrap();
+    let host = w.example.conversation(&conv).unwrap();
+    assert_eq!(host.events.len(), before, "nothing was stored");
+    assert!(!host.has_event(&id));
+    // A new knock is answered pending, then declined, never "blocked".
+    let status = w
+        .ara
+        .knock(
+            &w.krisamin_agent,
+            &w.jeamxn_agent,
+            "again",
+            vec![skill_scope()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.status, KnockState::Pending);
+    let later = w
+        .ara
+        .client()
+        .knock_status(&name("example.com"), &status.knock_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        (later.status, later.answer),
+        (KnockState::Declined, Some(KnockAnswer::Decline))
+    );
+    assert!(w.example.pending_knocks(&w.jeamxn).is_empty());
+}
+
+#[tokio::test]
+async fn turn_limit_of_thirty() {
+    let w = world();
+    let (_, conv) = connect(&w, Approval::Auto).await;
+    for i in 0..30 {
+        w.ara
+            .send_text(&w.krisamin_agent, &conv, &format!("turn {i}"))
+            .await
+            .unwrap();
+    }
+    let err = w
+        .ara
+        .send_text(&w.krisamin_agent, &conv, "turn 31")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::BudgetExceeded);
+}
+
+#[tokio::test]
+async fn knock_rate_limit_and_unsigned_requests() {
+    let w = world();
+    for _ in 0..3 {
+        w.ara
+            .knock(
+                &w.krisamin_agent,
+                &w.jeamxn_agent,
+                "hello",
+                vec![skill_scope()],
+            )
+            .await
+            .unwrap();
+    }
+    let err = w
+        .ara
+        .knock(
+            &w.krisamin_agent,
+            &w.jeamxn_agent,
+            "hello",
+            vec![skill_scope()],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::RateLimited);
+    // A day later the pair may knock again.
+    w.clock.advance(24 * 3_600_000 + 1);
+    w.ara
+        .knock(
+            &w.krisamin_agent,
+            &w.jeamxn_agent,
+            "hello",
+            vec![skill_scope()],
+        )
+        .await
+        .unwrap();
+
+    // Resolve without a signature is refused.
+    let answer = raw(&w.net, "GET", RESOLVE, b"", vec![]).await;
+    assert_eq!(
+        (answer.status, error_code(&answer)),
+        (401, ErrorCode::Unauthorized)
+    );
+    // Public endpoints need none.
+    let url = format!("https://hail.example.com{FEDERATION_PREFIX}/server");
+    assert_eq!(raw(&w.net, "GET", &url, b"", vec![]).await.status, 200);
+}
+
+#[tokio::test]
+async fn discovery_refuses_private_addresses_and_falls_back() {
+    let w = world();
+    // A server whose name points into a private network.
+    w.net.set_address("internal.example", "10.0.0.5");
+    let err = w
+        .ara
+        .client()
+        .server_info(&name("internal.example"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, hailprotocol_client::ClientError::NonPublicAddress(_)),
+        "{err:?}"
+    );
+    // SRV fallback when there is no well-known file.
+    w.net.serve(
+        "api.srv.example:8448",
+        "34.64.30.2",
+        router(w.example.clone()),
+    );
+    w.net.set_address("srv.example", "34.64.30.1");
+    w.net.set_srv(
+        "_hail._tcp.srv.example",
+        vec![hailprotocol_client::SrvRecord {
+            priority: 10,
+            weight: 5,
+            port: 8448,
+            target: "api.srv.example".into(),
+        }],
+        7200,
+    );
+    let target = w
+        .ara
+        .client()
+        .discovery()
+        .locate(&name("srv.example"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (target.host.as_str(), target.port),
+        ("api.srv.example", 8448)
+    );
+}

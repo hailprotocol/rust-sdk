@@ -1,3 +1,3 @@
 [submodule "spec"]
 	path = spec
-	url = ../specification
+	url = https://github.com/hailprotocol/specification.git

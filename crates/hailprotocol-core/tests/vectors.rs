@@ -43,7 +43,11 @@ fn keys_json() {
         let label = s(&k["label"]);
         assert_eq!(
             label,
-            format!("hailprotocol test vector key: {} {}", s(&k["server"]), s(&k["keyId"]))
+            format!(
+                "hailprotocol test vector key: {} {}",
+                s(&k["server"]),
+                s(&k["keyId"])
+            )
         );
         let seed = b64::sha256(label.as_bytes());
         let hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
@@ -94,12 +98,24 @@ fn events_json() {
         let host = key(s(&c["hostKey"]));
         let unsigned = Event::from_value(c["unsignedEvent"].clone()).unwrap();
 
-        assert_eq!(unsigned.content_hash_input(), s(&c["contentHashInput"]), "{name}");
-        assert_eq!(unsigned.compute_content_hash(), s(&c["contentHash"]), "{name}");
+        assert_eq!(
+            unsigned.content_hash_input(),
+            s(&c["contentHashInput"]),
+            "{name}"
+        );
+        assert_eq!(
+            unsigned.compute_content_hash(),
+            s(&c["contentHash"]),
+            "{name}"
+        );
 
         let mut ev = unsigned.clone();
         ev.seal_origin(&origin);
-        assert_eq!(ev.signing_input(Role::Origin), s(&c["originSigningInput"]), "{name}");
+        assert_eq!(
+            ev.signing_input(Role::Origin),
+            s(&c["originSigningInput"]),
+            "{name}"
+        );
         assert_eq!(
             ev.as_map()["signatures"]["origin"]["sig"],
             c["originSignature"],
@@ -113,8 +129,16 @@ fn events_json() {
 
         let depth = c["depth"].as_u64().unwrap();
         let id = ev.sequence(depth, &host);
-        assert_eq!(ev.signing_input(Role::Host), s(&c["hostSigningInput"]), "{name}");
-        assert_eq!(ev.as_map()["signatures"]["host"]["sig"], c["hostSignature"], "{name}");
+        assert_eq!(
+            ev.signing_input(Role::Host),
+            s(&c["hostSigningInput"]),
+            "{name}"
+        );
+        assert_eq!(
+            ev.as_map()["signatures"]["host"]["sig"],
+            c["hostSignature"],
+            "{name}"
+        );
         assert_eq!(id.as_str(), s(&c["eventId"]), "{name}");
         assert_eq!(
             jcs::canonicalize(&ev.to_value()),
@@ -125,14 +149,22 @@ fn events_json() {
         let redacted = ev.redacted();
         assert_eq!(redacted.to_value(), c["redactedEvent"], "{name} redacted");
         let same = redacted.compute_event_id() == id;
-        assert_eq!(same, c["redactedEventIdMatches"].as_bool().unwrap(), "{name}");
+        assert_eq!(
+            same,
+            c["redactedEventIdMatches"].as_bool().unwrap(),
+            "{name}"
+        );
 
         // The final event verifies with the published key documents.
         let origin_keys = ServerKeys::build(&[&origin], Default::default(), u64::MAX / 4);
         let host_keys = ServerKeys::build(&[&host], Default::default(), u64::MAX / 4);
         let final_event = Event::from_value(c["finalEvent"].clone()).unwrap();
-        final_event.verify_sequenced(&origin_keys, &host_keys, false).unwrap();
-        redacted.verify_sequenced(&origin_keys, &host_keys, true).unwrap();
+        final_event
+            .verify_sequenced(&origin_keys, &host_keys, false)
+            .unwrap();
+        redacted
+            .verify_sequenced(&origin_keys, &host_keys, true)
+            .unwrap();
     }
 }
 
@@ -170,9 +202,16 @@ fn card_signature_json() {
 
     let mut card = AgentCard(v["card"].clone());
     assert_eq!(card.canonical_payload(), s(&v["canonicalPayload"]));
-    let input = format!("{}.{}", s(&v["protected"]), b64::url_encode(card.canonical_payload()));
+    let input = format!(
+        "{}.{}",
+        s(&v["protected"]),
+        b64::url_encode(card.canonical_payload())
+    );
     assert_eq!(input, s(&v["signingInput"]));
-    assert_eq!(b64::url_encode(signer.sign(input.as_bytes())), s(&v["signature"]));
+    assert_eq!(
+        b64::url_encode(signer.sign(input.as_bytes())),
+        s(&v["signature"])
+    );
 
     card.sign(&signer);
     assert_eq!(card.0, v["signedCard"]);

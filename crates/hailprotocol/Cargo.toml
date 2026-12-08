@@ -1,0 +1,29 @@
+[package]
+name = "hailprotocol"
+description = "Hail Core 1.0 reference implementation: federated addresses, discovery and access control for A2A agents"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["client", "server"]
+## Discovery and signed requests to other servers.
+client = ["dep:hailprotocol-client", "hailprotocol-client/reqwest", "hailprotocol-client/hickory"]
+## The axum homeserver.
+server = ["client", "dep:hailprotocol-server"]
+
+[dependencies]
+hailprotocol-core.workspace = true
+hailprotocol-signature.workspace = true
+hailprotocol-client = { workspace = true, optional = true }
+hailprotocol-server = { workspace = true, optional = true }
+
+[lints]
+workspace = true

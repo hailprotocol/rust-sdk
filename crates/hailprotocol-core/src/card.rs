@@ -160,7 +160,9 @@ impl AgentCard {
             return Err(CardError::WrongServer);
         }
         let payload = b64::url_encode(self.canonical_payload());
-        let list = self.0["signatures"].as_array().ok_or(CardError::Signature)?;
+        let list = self.0["signatures"]
+            .as_array()
+            .ok_or(CardError::Signature)?;
         let mut last = CardError::Signature;
         for entry in list {
             match verify_one(entry, &payload, keys, now_ms) {
@@ -172,9 +174,17 @@ impl AgentCard {
     }
 }
 
-fn verify_one(entry: &Value, payload: &str, keys: &ServerKeys, now_ms: u64) -> Result<(), CardError> {
-    let protected = entry["protected"].as_str().ok_or(CardError::Header("missing"))?;
-    let header_bytes = b64::url_decode(protected).map_err(|_| CardError::Header("not base64url"))?;
+fn verify_one(
+    entry: &Value,
+    payload: &str,
+    keys: &ServerKeys,
+    now_ms: u64,
+) -> Result<(), CardError> {
+    let protected = entry["protected"]
+        .as_str()
+        .ok_or(CardError::Header("missing"))?;
+    let header_bytes =
+        b64::url_decode(protected).map_err(|_| CardError::Header("not base64url"))?;
     let header: Value =
         serde_json::from_slice(&header_bytes).map_err(|_| CardError::Header("not JSON"))?;
     match header["alg"].as_str() {
@@ -182,7 +192,8 @@ fn verify_one(entry: &Value, payload: &str, keys: &ServerKeys, now_ms: u64) -> R
         _ => return Err(CardError::Header("alg must be Ed25519 or EdDSA")),
     }
     let kid = header["kid"].as_str().ok_or(CardError::Header("no kid"))?;
-    let key_ref = KeyRef::parse(kid).map_err(|_| CardError::Header("kid is not a key reference"))?;
+    let key_ref =
+        KeyRef::parse(kid).map_err(|_| CardError::Header("kid is not a key reference"))?;
     if key_ref.server != keys.server_name {
         return Err(CardError::WrongServer);
     }

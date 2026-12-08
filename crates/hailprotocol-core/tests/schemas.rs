@@ -26,12 +26,16 @@ fn read(path: &Path) -> Value {
 }
 
 fn typed<T: DeserializeOwned>(v: &Value) -> Result<(), String> {
-    serde_json::from_value::<T>(v.clone()).map(|_| ()).map_err(|e| e.to_string())
+    serde_json::from_value::<T>(v.clone())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn content_typed(ev: &Event) -> Result<(), String> {
     fn read_as<T: DeserializeOwned>(ev: &Event) -> Result<(), String> {
-        content::from_event::<T>(ev).map(|_| ()).ok_or_else(|| "content does not decode".into())
+        content::from_event::<T>(ev)
+            .map(|_| ())
+            .ok_or_else(|| "content does not decode".into())
     }
     match ev.event_type() {
         "hail.conversation.create" => read_as::<content::Create>(ev),
@@ -50,7 +54,10 @@ fn decode(name: &str, v: &Value) -> Result<(), String> {
     match name {
         "agent-card" => {
             typed::<AgentCard>(v)?;
-            AgentCard(v.clone()).hail().map(|_| ()).map_err(|e| e.to_string())
+            AgentCard(v.clone())
+                .hail()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         }
         "card-extension" => typed::<CardExtension>(v),
         "conversation-events" => typed::<ConversationEvents>(v),
@@ -153,7 +160,9 @@ fn vector_objects() {
 /// Markdown files of the specification, recursively.
 fn docs() -> Vec<PathBuf> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for e in entries {
             let path = e.unwrap().path();
             if path.is_dir() {

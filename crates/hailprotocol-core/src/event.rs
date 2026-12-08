@@ -136,7 +136,8 @@ impl Event {
 
     /// Sets `chain`.
     pub fn with_chain(mut self, chain: &Chain) -> Self {
-        self.0.insert("chain".into(), serde_json::to_value(chain).expect("chain"));
+        self.0
+            .insert("chain".into(), serde_json::to_value(chain).expect("chain"));
         self
     }
 
@@ -169,12 +170,16 @@ impl Event {
 
     /// `type`.
     pub fn event_type(&self) -> &str {
-        self.0.get("type").and_then(Value::as_str).unwrap_or_default()
+        self.0
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
     }
 
     /// `conversation`.
     pub fn conversation(&self) -> Result<ConversationId, EventError> {
-        ConversationId::parse(self.str_field("conversation")?).map_err(|_| EventError::Field("conversation"))
+        ConversationId::parse(self.str_field("conversation")?)
+            .map_err(|_| EventError::Field("conversation"))
     }
 
     /// `sender`.
@@ -301,8 +306,11 @@ impl Event {
 
     /// `$` and base64url SHA-256 of the host signing input.
     pub fn compute_event_id(&self) -> EventId {
-        EventId::parse(format!("${}", b64::sha256_url(self.signing_input(Role::Host))))
-            .expect("43 base64url characters")
+        EventId::parse(format!(
+            "${}",
+            b64::sha256_url(self.signing_input(Role::Host))
+        ))
+        .expect("43 base64url characters")
     }
 
     /// Adds one signature.

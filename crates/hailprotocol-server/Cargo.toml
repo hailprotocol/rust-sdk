@@ -1,0 +1,31 @@
+[package]
+name = "hailprotocol-server"
+description = "Hail federation API router, access control and conversation hosting on axum"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+hailprotocol-core.workspace = true
+hailprotocol-signature.workspace = true
+hailprotocol-client.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

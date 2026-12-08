@@ -185,7 +185,9 @@ fn is_crockford(c: u8) -> bool {
 }
 
 fn check_opaque(text: &str) -> Result<(), &'static str> {
-    let ulid = text.strip_prefix('~').ok_or("opaque value must start with ~")?;
+    let ulid = text
+        .strip_prefix('~')
+        .ok_or("opaque value must start with ~")?;
     let b = ulid.as_bytes();
     if b.len() != 26 {
         return Err("ULID must have 26 characters");
@@ -199,7 +201,7 @@ fn check_opaque(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn split_sigil<'a>(text: &'a str, sigil: char) -> Result<(&'a str, &'a str), &'static str> {
+fn split_sigil(text: &str, sigil: char) -> Result<(&str, &str), &'static str> {
     if text.len() > MAX_ID_LEN {
         return Err("longer than 255 octets");
     }
@@ -253,8 +255,12 @@ fn check_event_id(text: &str) -> Result<(), &'static str> {
 }
 
 fn check_key_id(text: &str) -> Result<(), &'static str> {
-    let name = text.strip_prefix("ed25519:").ok_or("key ID must start with ed25519:")?;
-    if (1..=32).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+    let name = text
+        .strip_prefix("ed25519:")
+        .ok_or("key ID must start with ed25519:")?;
+    if (1..=32).contains(&name.len())
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
         Ok(())
     } else {
         Err("key ID name must be 1 to 32 of A-Z a-z 0-9 _")
@@ -280,7 +286,9 @@ pub(crate) fn is_reverse_domain(text: &str) -> bool {
         let b = segment.as_bytes();
         if b.is_empty()
             || !b[0].is_ascii_lowercase()
-            || !b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            || !b
+                .iter()
+                .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
         {
             return false;
         }
@@ -383,19 +391,25 @@ string_id!(
 );
 
 fn server_part(text: &str) -> ServerName {
-    let (_, server) = text.split_once(':').expect("checked identifier has a server name");
+    let (_, server) = text
+        .split_once(':')
+        .expect("checked identifier has a server name");
     ServerName(server.to_owned())
 }
 
 impl ServerName {
     /// Host part, without the port.
     pub fn host(&self) -> &str {
-        self.0.split_once(':').map_or(self.0.as_str(), |(host, _)| host)
+        self.0
+            .split_once(':')
+            .map_or(self.0.as_str(), |(host, _)| host)
     }
 
     /// Explicit port, if the name carries one.
     pub fn port(&self) -> Option<u16> {
-        self.0.split_once(':').and_then(|(_, port)| port.parse().ok())
+        self.0
+            .split_once(':')
+            .and_then(|(_, port)| port.parse().ok())
     }
 }
 
@@ -561,7 +575,9 @@ impl HailUri {
         }
         let rest = text.strip_prefix("hail:").ok_or(URI_ERROR)?;
         if rest.starts_with("@~") {
-            return PrincipalId::parse(rest).map(Self::Principal).map_err(|_| URI_ERROR);
+            return PrincipalId::parse(rest)
+                .map(Self::Principal)
+                .map_err(|_| URI_ERROR);
         }
         match rest.chars().next() {
             Some('@') => Handle::parse(rest).map(Self::Handle),
@@ -622,6 +638,9 @@ mod tests {
         assert!(ServerName::is_valid("a.b:65535"));
         assert!(!ServerName::is_valid("a.b:65536"));
         assert!(!ServerName::is_valid("a.b:0"));
-        assert_eq!(ServerName::parse("hail.example.com:8448").unwrap().port(), Some(8448));
+        assert_eq!(
+            ServerName::parse("hail.example.com:8448").unwrap().port(),
+            Some(8448)
+        );
     }
 }

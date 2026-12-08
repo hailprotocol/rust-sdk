@@ -60,7 +60,10 @@ const CORE: [(ErrorCode, &str, u16); 13] = [
 pub struct BadCode(pub String);
 
 fn is_upper_word(word: &str) -> bool {
-    !word.is_empty() && word.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
 impl ErrorCode {
@@ -75,7 +78,9 @@ impl ErrorCode {
             if digits > 0
                 && let Some(name) = tail.strip_prefix('_')
                 && !name.is_empty()
-                && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
             {
                 return Ok(Self::Other(text.to_owned()));
             }
@@ -86,7 +91,8 @@ impl ErrorCode {
         }
         let mut words = text.split('_');
         let first = words.next().unwrap_or_default();
-        let first_ok = first.as_bytes().first().is_some_and(u8::is_ascii_uppercase) && is_upper_word(first);
+        let first_ok =
+            first.as_bytes().first().is_some_and(u8::is_ascii_uppercase) && is_upper_word(first);
         let rest: Vec<&str> = words.collect();
         if first_ok && !rest.is_empty() && rest.iter().all(|w| is_upper_word(w)) {
             Ok(Self::Other(text.to_owned()))

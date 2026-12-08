@@ -113,21 +113,30 @@ pub fn new_nonce() -> String {
     b64::url_encode(bytes)
 }
 
-/// Signs a request with explicit parameters (used by tests and vectors).
+/// Validity window and nonce of one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window<'a> {
+    /// Unix seconds.
+    pub created: u64,
+    /// Unix seconds, at most 300 after `created`.
+    pub expires: u64,
+    /// At least 16 of `[A-Za-z0-9_-]`.
+    pub nonce: &'a str,
+}
+
+/// Signs a request with an explicit window and nonce (used by tests and vectors).
 pub fn sign_with(
     key: &SigningKey,
     method: &str,
     target_uri: &str,
     destination: &ServerName,
     body: &[u8],
-    created: u64,
-    expires: u64,
-    nonce: &str,
+    window: Window<'_>,
 ) -> SignedHeaders {
     let params = Params {
-        created,
-        expires,
-        nonce: nonce.to_owned(),
+        created: window.created,
+        expires: window.expires,
+        nonce: window.nonce.to_owned(),
         keyid: key.key_ref().to_string(),
         alg: "ed25519".into(),
     };
@@ -160,16 +169,13 @@ pub fn sign_request(
     body: &[u8],
     now_s: u64,
 ) -> SignedHeaders {
-    sign_with(
-        key,
-        method,
-        target_uri,
-        destination,
-        body,
-        now_s,
-        now_s + MAX_LIFETIME_S,
-        &new_nonce(),
-    )
+    let nonce = new_nonce();
+    let window = Window {
+        created: now_s,
+        expires: now_s + MAX_LIFETIME_S,
+        nonce: &nonce,
+    };
+    sign_with(key, method, target_uri, destination, body, window)
 }
 
 /// Which of the eight checks failed. Every case answers 401 `HAIL_UNAUTHORIZED`.
@@ -273,7 +279,12 @@ fn parse_params(text: &str) -> Option<Params> {
     let mut alg = None;
     for item in rest.split(';').skip(1) {
         let (name, value) = item.split_once('=')?;
-        let unquote = || value.strip_prefix('"')?.strip_suffix('"').map(str::to_owned);
+        let unquote = || {
+            value
+                .strip_prefix('"')?
+                .strip_suffix('"')
+                .map(str::to_owned)
+        };
         let slot = match name {
             "created" => {
                 created = Some(value.parse().ok()?);
@@ -392,12 +403,22 @@ impl Pending {
     ///
     /// The nonce is recorded only after the signature verifies, so a forged
     /// request cannot use up a nonce of a genuine one.
-    pub fn finish(self, keys: &ServerKeys, nonces: &NonceStore, now_s: u64) -> Result<ServerName, SignatureError> {
+    pub fn finish(
+        self,
+        keys: &ServerKeys,
+        nonces: &NonceStore,
+        now_s: u64,
+    ) -> Result<ServerName, SignatureError> {
         if keys.server_name != self.origin {
-            return Err(SignatureError::Key("key document is for another server".into()));
+            return Err(SignatureError::Key(
+                "key document is for another server".into(),
+            ));
         }
         let key = keys
-            .key_for(&self.key_ref.key_id, self.params.created.saturating_mul(1000))
+            .key_for(
+                &self.key_ref.key_id,
+                self.params.created.saturating_mul(1000),
+            )
             .map_err(|e| SignatureError::Key(e.to_string()))?;
         if !verify_raw(&key, self.base.as_bytes(), &self.signature) {
             return Err(SignatureError::Signature);

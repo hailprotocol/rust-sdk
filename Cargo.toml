@@ -16,14 +16,12 @@ categories = ["network-programming", "cryptography"]
 [workspace.dependencies]
 hailprotocol-core = { path = "crates/hailprotocol-core", version = "0.1.0" }
 hailprotocol-signature = { path = "crates/hailprotocol-signature", version = "0.1.0" }
-hailprotocol-client = { path = "crates/hailprotocol-client", version = "0.1.0" }
+hailprotocol-client = { path = "crates/hailprotocol-client", version = "0.1.0", default-features = false }
 hailprotocol-server = { path = "crates/hailprotocol-server", version = "0.1.0" }
 
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.23"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-chrono-tz = "0.10"
 ed25519-dalek = "3"
 getrandom = "0.4"
 hickory-resolver = "0.26"

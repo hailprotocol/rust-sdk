@@ -212,8 +212,10 @@ impl ServerKeys {
         };
         let input = doc.signing_input();
         for key in keys {
-            doc.signatures
-                .insert(key.key_id().clone(), b64::url_encode(key.sign(input.as_bytes())));
+            doc.signatures.insert(
+                key.key_id().clone(),
+                b64::url_encode(key.sign(input.as_bytes())),
+            );
         }
         doc
     }
@@ -221,10 +223,7 @@ impl ServerKeys {
     /// JCS of the document without `signatures`.
     pub fn signing_input(&self) -> String {
         let mut value = serde_json::to_value(self).expect("key document serializes");
-        value
-            .as_object_mut()
-            .expect("object")
-            .remove("signatures");
+        value.as_object_mut().expect("object").remove("signatures");
         jcs::canonicalize(&value)
     }
 
@@ -239,7 +238,8 @@ impl ServerKeys {
         }
         let input = self.signing_input();
         for (key_id, entry) in &self.verify_keys {
-            let key = parse_public_key(&entry.key).ok_or_else(|| KeyProblem::BadKey(key_id.to_string()))?;
+            let key = parse_public_key(&entry.key)
+                .ok_or_else(|| KeyProblem::BadKey(key_id.to_string()))?;
             let sig = self
                 .signatures
                 .get(key_id)
