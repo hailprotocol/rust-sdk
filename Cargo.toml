@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/hailprotocol/rust-sdk"
+homepage = "https://hailprotocol.org"
+authors = ["The ara team"]
+keywords = ["hail", "a2a", "agents", "federation", "protocol"]
+categories = ["network-programming", "cryptography"]
+
+[workspace.dependencies]
+hailprotocol-core = { path = "crates/hailprotocol-core", version = "0.1.0" }
+hailprotocol-signature = { path = "crates/hailprotocol-signature", version = "0.1.0" }
+hailprotocol-client = { path = "crates/hailprotocol-client", version = "0.1.0" }
+hailprotocol-server = { path = "crates/hailprotocol-server", version = "0.1.0" }
+
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chrono-tz = "0.10"
+ed25519-dalek = "3"
+getrandom = "0.4"
+hickory-resolver = "0.26"
+http = "1"
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+ryu-js = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "macros", "rt", "rt-multi-thread", "time"] }
+tower = { version = "0.5", features = ["util"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
