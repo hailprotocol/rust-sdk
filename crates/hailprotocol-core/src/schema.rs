@@ -206,11 +206,11 @@ fn chain(v: &Value, p: &str) -> Check {
     let m = object(v, p)?;
     required(m, p, &["hops", "root", "via"])?;
     only(m, p, &["hops", "root", "via"])?;
-    integer(&m["hops"], &at(p, "hops"), 0, 4)?;
+    // Shape only: the limits are judged at access control step 7 (spec/08).
+    integer(&m["hops"], &at(p, "hops"), 0, 32)?;
     principal(&m["root"], &at(p, "root"))?;
     let vp = at(p, "via");
-    let via = array(&m["via"], &vp, 0, 4)?;
-    unique(via, &vp)?;
+    let via = array(&m["via"], &vp, 0, 32)?;
     for (i, item) in via.iter().enumerate() {
         principal(item, &idx(&vp, i))?;
     }
@@ -382,6 +382,7 @@ fn content_for(event_type: &str, v: &Value, p: &str) -> Check {
             task_id(&m["taskId"], &at(p, "taskId"))?;
             skill_id(&m["skill"], &at(p, "skill"))?;
             parts(&m["input"], &at(p, "input"))?;
+            opt(m, p, "performer", principal)?;
             opt(m, p, "grantId", grant_id)?;
             opt(m, p, "budget", |v, p| {
                 let b = object(v, p)?;

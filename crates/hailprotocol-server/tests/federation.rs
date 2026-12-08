@@ -766,3 +766,56 @@ async fn discovery_refuses_private_addresses_and_falls_back() {
         ("api.srv.example", 8448)
     );
 }
+
+#[tokio::test]
+async fn task_request_names_a_performer_the_host_checks() {
+    // spec/07 Section 5: a joined member other than the sender; left out
+    // only in a direct conversation.
+    let w = world();
+    let (grant_id, conv) = connect(&w, Approval::Auto).await;
+    let skill = SkillId::parse(SKILL).unwrap();
+    let ask = |performer: Option<PrincipalId>| {
+        let w = &w;
+        let skill = skill.clone();
+        let grant = grant_id.clone();
+        let conv = conv.clone();
+        async move {
+            w.ara
+                .request_task_to(
+                    &w.krisamin_agent,
+                    &conv,
+                    performer.as_ref(),
+                    &skill,
+                    vec![Part::text("x")],
+                    Some(grant),
+                    None,
+                    Some(&chain(w)),
+                )
+                .await
+                .1
+        }
+    };
+    let err = ask(Some(w.krisamin_agent.clone())).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::BadEvent);
+    let err = ask(Some(w.jeamxn.clone())).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::BadEvent);
+    ask(Some(w.jeamxn_agent.clone())).await.unwrap();
+    // Direct: the other member performs.
+    ask(None).await.unwrap();
+    let named: Vec<Option<PrincipalId>> = w
+        .example
+        .conversation(&conv)
+        .unwrap()
+        .events
+        .iter()
+        .filter(|e| e.event_type() == "hail.task.request")
+        .filter_map(content::from_event::<content::TaskRequest>)
+        .map(|r| r.performer)
+        .collect();
+    assert_eq!(named, vec![Some(w.jeamxn_agent.clone()), None]);
+    let done = statuses(&w.example, &conv)
+        .into_iter()
+        .filter(|s| s.state == TaskState::Completed)
+        .count();
+    assert_eq!(done, 2);
+}

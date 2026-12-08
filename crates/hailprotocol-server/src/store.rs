@@ -160,6 +160,15 @@ impl Conversation {
         out
     }
 
+    /// Kind from `hail.conversation.create`, if it is known.
+    pub fn kind(&self) -> Option<hailprotocol_core::content::ConversationKind> {
+        self.events
+            .iter()
+            .find(|e| e.event_type() == "hail.conversation.create")
+            .and_then(hailprotocol_core::content::from_event::<hailprotocol_core::content::Create>)
+            .map(|c| c.kind)
+    }
+
     /// True if the principal has joined and not left.
     pub fn is_joined(&self, p: &PrincipalId) -> bool {
         self.members().get(p) == Some(&Membership::Join)

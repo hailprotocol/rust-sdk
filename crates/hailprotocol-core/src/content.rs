@@ -162,6 +162,10 @@ pub struct TaskRequest {
     pub skill: SkillId,
     /// Input Parts.
     pub input: Vec<Part>,
+    /// Agent asked to do the task (spec/07 Section 5). Required outside
+    /// `direct` conversations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performer: Option<PrincipalId>,
     /// Grant relied on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_id: Option<GrantId>,

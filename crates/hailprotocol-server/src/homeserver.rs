@@ -980,8 +980,30 @@ impl Homeserver {
         self.store.conversation(id)
     }
 
-    /// Picks the performer of a task request: another joined member, a local
-    /// agent with the skill first. Hail 1.0 has no performer field.
+    /// The performer of a task request (spec/07 Section 5): the `performer`
+    /// it names, or in a `direct` conversation the other member.
+    fn performer_of(
+        conv: &Conversation,
+        sender: &PrincipalId,
+        req: &TaskRequest,
+    ) -> Result<PrincipalId, ErrorBody> {
+        let bad = |m: &str| fail(ErrorCode::BadEvent, m);
+        match &req.performer {
+            Some(p) if p == sender => Err(bad("performer must not be the sender")),
+            Some(p) if !conv.is_joined(p) => Err(bad("performer is not a joined member")),
+            Some(p) => Ok(p.clone()),
+            None if conv.kind() == Some(ConversationKind::Direct) => conv
+                .members()
+                .into_iter()
+                .find(|(m, s)| m != sender && *s == Membership::Join)
+                .map(|(m, _)| m)
+                .ok_or_else(|| bad("no other member to perform the task")),
+            None => Err(bad("performer is required outside direct conversations")),
+        }
+    }
+
+    /// Default performer when the requester names none: another joined
+    /// member, a local agent with the skill first.
     fn performer_for(
         &self,
         conv: &Conversation,
@@ -1012,9 +1034,8 @@ impl Homeserver {
                 if let (Some(req), Ok(sender)) =
                     (content::from_event::<TaskRequest>(ev), ev.sender())
                 {
-                    let performer = self
-                        .performer_for(conv, &sender, &req.skill)
-                        .unwrap_or_else(|| sender.clone());
+                    let performer =
+                        Self::performer_of(conv, &sender, &req).unwrap_or_else(|_| sender.clone());
                     conv.tasks.insert(
                         req.task_id.clone(),
                         TaskRecord {
@@ -1120,6 +1141,11 @@ impl Homeserver {
                 if !(conv.is_joined(sender) || (joining && conv.is_invited(sender))) {
                     return Err(fail(ErrorCode::Forbidden, "not a member").into());
                 }
+                if ev.event_type() == "hail.task.request" {
+                    let req = content::from_event::<TaskRequest>(&ev)
+                        .ok_or_else(|| fail(ErrorCode::BadEvent, "bad task request"))?;
+                    Self::performer_of(&conv, sender, &req)?;
+                }
                 let id = self.sequence_into(&mut conv, ev.clone())?;
                 let stored = conv.events.last().expect("just added").clone();
                 if let Some(req) = content::from_event::<TaskRequest>(&stored)
@@ -1198,7 +1224,9 @@ impl Homeserver {
         .await
     }
 
-    /// Asks for a task. The task ID is minted here (spec/07 rule 1).
+    /// Asks for a task. The task ID is minted here (spec/07 rule 1). The
+    /// performer is another joined member, a local agent with the skill first;
+    /// use [`Self::request_task_to`] to name it.
     #[allow(clippy::too_many_arguments)]
     pub async fn request_task(
         &self,
@@ -1210,11 +1238,43 @@ impl Homeserver {
         budget: Option<Budget>,
         chain: Option<&Chain>,
     ) -> (TaskId, Result<EventId, Error>) {
+        let performer = self
+            .store
+            .conversation(conversation)
+            .and_then(|c| self.performer_for(&c, sender, skill));
+        self.request_task_to(
+            sender,
+            conversation,
+            performer.as_ref(),
+            skill,
+            input,
+            grant_id,
+            budget,
+            chain,
+        )
+        .await
+    }
+
+    /// Asks a named performer for a task (spec/07 Section 5). `None` leaves
+    /// `performer` out, which only a `direct` conversation accepts.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_task_to(
+        &self,
+        sender: &PrincipalId,
+        conversation: &ConversationId,
+        performer: Option<&PrincipalId>,
+        skill: &SkillId,
+        input: Vec<Part>,
+        grant_id: Option<GrantId>,
+        budget: Option<Budget>,
+        chain: Option<&Chain>,
+    ) -> (TaskId, Result<EventId, Error>) {
         let task_id = TaskId::generate(self.server_name(), self.now());
         let req = TaskRequest {
             task_id: task_id.clone(),
             skill: skill.clone(),
             input,
+            performer: performer.cloned(),
             grant_id,
             budget,
             extra: Map::new(),
@@ -1568,6 +1628,17 @@ impl Homeserver {
         let conv_id = ev.conversation().map_err(|e| bad(e.to_string()))?;
         let _guard = self.seq.lock().await;
         let mut conv = self.store.conversation(&conv_id).ok_or_else(not_found)?;
+        let request = (ev.event_type() == "hail.task.request")
+            .then(|| content::from_event::<TaskRequest>(&ev))
+            .flatten();
+        if ev.event_type() == "hail.task.request" && request.is_none() {
+            return Err(bad("bad task request".into()));
+        }
+        // Step 2, task requests: a performer the host can check (spec/07 Section 5).
+        let performer = match &request {
+            Some(r) => Some(Self::performer_of(&conv, &sender, r)?),
+            None => None,
+        };
         // Step 3: block. Look like success, keep nothing.
         let blocked = conv
             .members()
@@ -1578,15 +1649,6 @@ impl Homeserver {
             let mut ghost = ev.clone();
             return Ok(ghost.sequence(conv.next_depth(), &self.config.key));
         }
-        let request = (ev.event_type() == "hail.task.request")
-            .then(|| content::from_event::<TaskRequest>(&ev))
-            .flatten();
-        if ev.event_type() == "hail.task.request" && request.is_none() {
-            return Err(bad("bad task request".into()));
-        }
-        let performer = request
-            .as_ref()
-            .and_then(|r| self.performer_for(&conv, &sender, &r.skill));
         // Step 4: contact policy of the target.
         if let Some(p) = performer.as_ref().and_then(|p| self.store.principal(p))
             && p.contact_policy == ContactPolicy::Owner

@@ -36,7 +36,7 @@ pub fn redaction_keep(event_type: &str) -> &'static [&'static str] {
         "hail.conversation.config" => &["joinRule", "historyVisibility"],
         "hail.conversation.tombstone" => &["successor"],
         "hail.member" => &["membership", "principal"],
-        "hail.task.request" => &["taskId", "skill"],
+        "hail.task.request" => &["taskId", "skill", "performer"],
         "hail.task.status" => &["taskId", "state"],
         "hail.task.artifact" | "hail.task.cancel" => &["taskId"],
         "hail.redaction" => &["redacts"],
