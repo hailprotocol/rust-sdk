@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use hailprotocol_client::{Clock, Http, HttpRequest, HttpResponse, ManualClock};
 use hailprotocol_core::chain::Chain;
-use hailprotocol_core::content::{self, Artifact, AuthReason, Part, TaskState, TaskStatus};
+use hailprotocol_core::content::{self, Artifact, AuthReason, Budget, Part, TaskState, TaskStatus};
 use hailprotocol_core::keys::SigningKey;
 use hailprotocol_core::wire::{Approval, ContactPolicy, KnockAnswer, KnockState, PrincipalKind};
 use hailprotocol_core::{
@@ -818,4 +818,158 @@ async fn task_request_names_a_performer_the_host_checks() {
         .filter(|s| s.state == TaskState::Completed)
         .count();
     assert_eq!(done, 2);
+}
+
+// ---- draft 3 ----------------------------------------------------------------
+
+#[tokio::test]
+async fn persons_start_with_knock_and_agents_with_owner() {
+    let w = world();
+    let person = w.ara.store().principal(&w.krisamin).unwrap();
+    assert_eq!(person.contact_policy, ContactPolicy::Knock);
+    let agent = w.ara.store().principal(&w.krisamin_agent).unwrap();
+    assert_eq!(agent.contact_policy, ContactPolicy::Owner);
+}
+
+#[tokio::test]
+async fn server_info_lists_the_organization() {
+    let w = world();
+    let plain = serde_json::to_value(w.ara.server_info()).unwrap();
+    assert!(plain.get("organization").is_none());
+    assert!(hailprotocol_core::schema::check("server", &plain).is_ok());
+
+    let mut config = Config::new(
+        name("example.org"),
+        "example.org",
+        key("example.org", "ed25519:2026a"),
+    );
+    config.organization = vec![name("example.net")];
+    let net = Arc::new(MemoryNet::new());
+    let http: Arc<dyn Http> = net.clone();
+    let c: Arc<dyn Clock> = w.clock.clone();
+    let hs = Homeserver::new(config, Arc::new(MemoryStore::new()), http, net, c);
+    let info = serde_json::to_value(hs.server_info()).unwrap();
+    assert_eq!(info["organization"], serde_json::json!(["example.net"]));
+    assert!(hailprotocol_core::schema::check("server", &info).is_ok());
+}
+
+async fn waiting_task(
+    w: &World,
+    budget: Option<Budget>,
+) -> (ConversationId, hailprotocol_core::TaskId) {
+    let (grant_id, conv) = connect(w, Approval::Ask).await;
+    let (task_id, sent) = w
+        .ara
+        .request_task(
+            &w.krisamin_agent,
+            &conv,
+            &SkillId::parse(SKILL).unwrap(),
+            vec![Part::text("x")],
+            Some(grant_id),
+            budget,
+            Some(&chain(w)),
+        )
+        .await;
+    sent.unwrap();
+    assert_eq!(
+        w.example.pending_approvals(&w.jeamxn),
+        vec![task_id.clone()]
+    );
+    (conv, task_id)
+}
+
+fn states(hs: &Homeserver, conv: &ConversationId) -> Vec<TaskState> {
+    statuses(hs, conv).into_iter().map(|s| s.state).collect()
+}
+
+#[tokio::test]
+async fn declined_approval_ends_rejected() {
+    let w = world();
+    let (conv, task_id) = waiting_task(&w, None).await;
+    w.example.decline_task(&w.jeamxn, &task_id).await.unwrap();
+    assert_eq!(
+        states(&w.ara, &conv),
+        vec![TaskState::AuthRequired, TaskState::Rejected]
+    );
+    assert!(w.example.pending_approvals(&w.jeamxn).is_empty());
+}
+
+#[tokio::test]
+async fn approval_wait_runs_out_after_seven_days() {
+    let w = world();
+    let (conv, task_id) = waiting_task(&w, None).await;
+    w.clock.advance(hailprotocol_server::APPROVAL_WAIT_MS - 1);
+    assert!(w.example.expire_approvals().await.unwrap().is_empty());
+    w.clock.advance(1);
+    assert_eq!(w.example.expire_approvals().await.unwrap(), vec![task_id]);
+    assert_eq!(
+        states(&w.ara, &conv),
+        vec![TaskState::AuthRequired, TaskState::Failed]
+    );
+}
+
+#[tokio::test]
+async fn approval_wait_ends_at_the_request_deadline() {
+    let w = world();
+    let budget = Budget {
+        max_turns: None,
+        max_cost: None,
+        deadline_ts: Some(T0 + 60_000),
+    };
+    let (conv, task_id) = waiting_task(&w, Some(budget)).await;
+    w.clock.advance(59_000);
+    assert!(w.example.expire_approvals().await.unwrap().is_empty());
+    w.clock.advance(1_000);
+    assert_eq!(w.example.expire_approvals().await.unwrap(), vec![task_id]);
+    assert_eq!(
+        states(&w.ara, &conv),
+        vec![TaskState::AuthRequired, TaskState::Failed]
+    );
+}
+
+#[tokio::test]
+async fn bare_a2a_callers_follow_the_order_of_checks() {
+    let w = world();
+    let url = |p: &PrincipalId| {
+        format!(
+            "https://hail.example.com/_hail/a2a/v1/{}",
+            hailprotocol_client::encode_path(p.as_str())
+        )
+    };
+    let body = serde_json::to_vec(&serde_json::json!({
+        "message": { "role": "ROLE_USER", "parts": [{ "text": "hi" }] },
+        "metadata": { "https://hailprotocol.org/ext/v1": { "skill": SKILL } }
+    }))
+    .unwrap();
+    // knock: a bare caller cannot knock, so the skill needs a grant.
+    let a = raw(&w.net, "POST", &url(&w.jeamxn_agent), &body, vec![]).await;
+    assert_eq!((a.status, error_code(&a)), (403, ErrorCode::GrantRequired));
+    // owner: the agent is hidden.
+    w.example
+        .set_contact_policy(&w.jeamxn, &w.jeamxn_agent, ContactPolicy::Owner, vec![])
+        .unwrap();
+    let a = raw(&w.net, "POST", &url(&w.jeamxn_agent), &body, vec![]).await;
+    assert_eq!((a.status, error_code(&a)), (404, ErrorCode::NotFound));
+    // open with the skill public: it runs.
+    w.example
+        .set_contact_policy(
+            &w.jeamxn,
+            &w.jeamxn_agent,
+            ContactPolicy::Open,
+            vec![SkillId::parse(SKILL).unwrap()],
+        )
+        .unwrap();
+    let a = raw(&w.net, "POST", &url(&w.jeamxn_agent), &body, vec![]).await;
+    assert_eq!(a.status, 200);
+    // A request that says it comes from a Hail server but carries no valid
+    // signature is refused, not served as a bare caller.
+    let a = raw(
+        &w.net,
+        "POST",
+        &url(&w.jeamxn_agent),
+        &body,
+        vec![("hail-origin".into(), "ara.ax".into())],
+    )
+    .await;
+    assert_eq!((a.status, error_code(&a)), (401, ErrorCode::Unauthorized));
 }

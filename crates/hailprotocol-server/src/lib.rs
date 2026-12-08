@@ -18,7 +18,7 @@ pub mod router;
 pub mod store;
 
 pub use agent::{Agent, TaskInput, TaskOutput};
-pub use homeserver::{Config, Error, Homeserver, OwnerAnswer, OwnerAnswerKind};
+pub use homeserver::{APPROVAL_WAIT_MS, Config, Error, Homeserver, OwnerAnswer, OwnerAnswerKind};
 pub use memory_net::MemoryNet;
 pub use router::{router, well_known_router};
 pub use store::{BlockTarget, MemoryStore, Principal, SkillDef, Store};

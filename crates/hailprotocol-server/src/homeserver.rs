@@ -199,7 +199,7 @@ pub struct Homeserver {
     seq: tokio::sync::Mutex<()>,
     agents: Mutex<HashMap<PrincipalId, Arc<dyn Agent>>>,
     owners: Mutex<HashMap<PrincipalId, Option<PrincipalId>>>,
-    approvals: Mutex<BTreeMap<TaskId, ConversationId>>,
+    approvals: Mutex<BTreeMap<TaskId, Waiting>>,
     failures: Mutex<Vec<String>>,
 }
 
@@ -209,6 +209,16 @@ impl std::fmt::Debug for Homeserver {
             .field("server_name", &self.config.server_name)
             .finish_non_exhaustive()
     }
+}
+
+/// How long a task waits for owner approval when the request sets no deadline (spec/07 Section 4, rule 6).
+pub const APPROVAL_WAIT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// A task waiting for owner approval.
+#[derive(Debug, Clone)]
+struct Waiting {
+    conversation: ConversationId,
+    until_ts: u64,
 }
 
 fn approval_of(grant: &Grant, skill: &SkillId) -> Approval {
@@ -323,6 +333,8 @@ impl Homeserver {
             spec_versions: vec![SPEC_VERSION.into()],
             conversation_versions: vec![CONVERSATION_VERSION.into()],
             extensions: Some(vec![hailprotocol_core::EXTENSION_URI.into()]),
+            organization: (!self.config.organization.is_empty())
+                .then(|| self.config.organization.clone()),
             extra: Map::new(),
         }
     }
@@ -393,7 +405,7 @@ impl Homeserver {
         let handle = Handle::new(localpart, self.server_name()).expect("valid localpart");
         let contact_policy = match kind {
             PrincipalKind::Agent => ContactPolicy::Owner,
-            _ => ContactPolicy::Contacts,
+            _ => ContactPolicy::Knock,
         };
         self.store.put_principal(Principal {
             id: id.clone(),
@@ -1321,7 +1333,7 @@ impl Homeserver {
             .lock()
             .expect("approvals")
             .iter()
-            .map(|(t, c)| (t.clone(), c.clone()))
+            .map(|(t, w)| (t.clone(), w.conversation.clone()))
             .collect();
         list.into_iter()
             .filter(|(t, c)| {
@@ -1341,13 +1353,100 @@ impl Homeserver {
             .lock()
             .expect("approvals")
             .get(task_id)
-            .cloned()
+            .map(|w| w.conversation.clone())
             .ok_or_else(not_found)?;
         let conv = self.store.conversation(&conv_id).ok_or_else(not_found)?;
         let task = conv.tasks.get(task_id).cloned().ok_or_else(not_found)?;
         self.require_owner(owner, &task.performer)?;
         self.approvals.lock().expect("approvals").remove(task_id);
         self.execute(&conv_id, &task).await
+    }
+
+    /// Owner action: declines a task waiting for approval; the performer sends `TASK_STATE_REJECTED`.
+    pub async fn decline_task(&self, owner: &PrincipalId, task_id: &TaskId) -> Result<(), Error> {
+        let conv_id = self
+            .approvals
+            .lock()
+            .expect("approvals")
+            .get(task_id)
+            .map(|w| w.conversation.clone())
+            .ok_or_else(not_found)?;
+        let conv = self.store.conversation(&conv_id).ok_or_else(not_found)?;
+        let task = conv.tasks.get(task_id).cloned().ok_or_else(not_found)?;
+        self.require_owner(owner, &task.performer)?;
+        self.approvals.lock().expect("approvals").remove(task_id);
+        self.end_waiting(
+            &conv_id,
+            &task,
+            TaskState::Rejected,
+            "The owner declined this task.",
+        )
+        .await
+    }
+
+    /// Ends every task whose approval wait ran out with `TASK_STATE_FAILED`
+    /// (spec/07 Section 4, rule 6). Call it from a timer; it returns the tasks it ended.
+    pub async fn expire_approvals(&self) -> Result<Vec<TaskId>, Error> {
+        let now = self.now();
+        let due: Vec<(TaskId, ConversationId)> = {
+            let mut map = self.approvals.lock().expect("approvals");
+            let due: Vec<(TaskId, ConversationId)> = map
+                .iter()
+                .filter(|(_, w)| w.until_ts <= now)
+                .map(|(t, w)| (t.clone(), w.conversation.clone()))
+                .collect();
+            for (t, _) in &due {
+                map.remove(t);
+            }
+            due
+        };
+        let mut ended = Vec::new();
+        for (task_id, conv_id) in due {
+            let Some(task) = self
+                .store
+                .conversation(&conv_id)
+                .and_then(|c| c.tasks.get(&task_id).cloned())
+            else {
+                continue;
+            };
+            if task.state.is_terminal() {
+                continue;
+            }
+            self.end_waiting(
+                &conv_id,
+                &task,
+                TaskState::Failed,
+                "The owner did not answer in time.",
+            )
+            .await?;
+            ended.push(task_id);
+        }
+        Ok(ended)
+    }
+
+    async fn end_waiting(
+        &self,
+        conv_id: &ConversationId,
+        task: &TaskRecord,
+        state: TaskState,
+        why: &str,
+    ) -> Result<(), Error> {
+        let status = TaskStatus {
+            task_id: task.id.clone(),
+            state,
+            reason: None,
+            message: Some(vec![Part::text(why)]),
+            extra: Map::new(),
+        };
+        self.send_event(
+            &task.performer,
+            conv_id,
+            "hail.task.status",
+            content::to_content(&status),
+            None,
+        )
+        .await?;
+        Ok(())
     }
 
     async fn run_task(&self, conv_id: &ConversationId, task_id: &TaskId) -> Result<(), Error> {
@@ -1362,10 +1461,17 @@ impl Homeserver {
             .and_then(|g| self.store.grant(g))
             .map_or(Approval::Auto, |g| approval_of(&g.grant, &task.skill));
         if approval == Approval::Ask {
-            self.approvals
-                .lock()
-                .expect("approvals")
-                .insert(task_id.clone(), conv_id.clone());
+            let deadline = content::from_event::<TaskRequest>(&task.request)
+                .and_then(|r| r.budget)
+                .and_then(|b| b.deadline_ts);
+            let until_ts = deadline.unwrap_or_else(|| self.now() + APPROVAL_WAIT_MS);
+            self.approvals.lock().expect("approvals").insert(
+                task_id.clone(),
+                Waiting {
+                    conversation: conv_id.clone(),
+                    until_ts,
+                },
+            );
             let status = TaskStatus {
                 task_id: task_id.clone(),
                 state: TaskState::AuthRequired,

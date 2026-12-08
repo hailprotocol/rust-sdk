@@ -265,7 +265,21 @@ async fn media(
     error(fail(ErrorCode::NotFound, "Not found"))
 }
 
-async fn a2a(State(hs): Hs, Path(principal): Path<String>, body: Bytes) -> Response {
+async fn a2a(
+    State(hs): Hs,
+    Path(principal): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // A request that claims to come from a Hail server must prove it; it never
+    // falls back to a bare caller (spec/10 Section 3.1).
+    if (headers.contains_key("hail-origin") || headers.contains_key("signature"))
+        && let Err(r) = signed(&hs, &method, &uri, &headers, &body).await
+    {
+        return r;
+    }
     let value = match parse_json(&body) {
         Ok(v) => v,
         Err(r) => return r,

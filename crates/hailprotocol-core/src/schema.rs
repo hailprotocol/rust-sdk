@@ -928,6 +928,14 @@ pub fn server(v: &Value, p: &str) -> Check {
             })?;
         }
         Ok(())
+    })?;
+    opt(m, p, "organization", |v, p| {
+        let list = array(v, p, 0, usize::MAX)?;
+        unique(list, p)?;
+        for (i, item) in list.iter().enumerate() {
+            server_name(item, &idx(p, i))?;
+        }
+        Ok(())
     })
 }
 

@@ -53,6 +53,9 @@ pub struct ServerInfo {
     /// Extension URIs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<String>>,
+    /// Server names grouped with this one for the contact policy `organization`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<Vec<ServerName>>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
