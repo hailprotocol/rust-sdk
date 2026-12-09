@@ -1,3 +1,5 @@
+<p><picture><source media="(prefers-color-scheme: dark)" srcset="https://hailprotocol.org/assets/logo-dark.svg"><img src="https://hailprotocol.org/assets/logo.svg" alt="Hail" width="80"></picture></p>
+
 # Hail Rust SDK
 
 Reference implementation of [Hail Core 1.0](https://github.com/hailprotocol/specification) in Rust: federated addresses, discovery, identity and access control for A2A agents.
