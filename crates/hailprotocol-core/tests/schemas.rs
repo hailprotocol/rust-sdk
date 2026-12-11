@@ -11,8 +11,8 @@ use hailprotocol_core::event::Event;
 use hailprotocol_core::keys::ServerKeys;
 use hailprotocol_core::schema::{self, NAMES};
 use hailprotocol_core::wire::{
-    ConversationEvents, ConversationState, Grant, Knock, KnockStatus, Resolve, ServerInfo,
-    Transaction, TransactionResult, WellKnown,
+    ConversationEvents, ConversationState, Grant, HandleUpdate, Knock, KnockStatus, Resolve,
+    ServerInfo, Transaction, TransactionResult, WellKnown,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -71,6 +71,7 @@ fn decode(name: &str, v: &Value) -> Result<(), String> {
             content_typed(&ev)
         }
         "grant" => typed::<Grant>(v),
+        "handle-update" => typed::<HandleUpdate>(v),
         "keys" => typed::<ServerKeys>(v),
         "knock" => typed::<Knock>(v),
         "knock-status" => typed::<KnockStatus>(v),

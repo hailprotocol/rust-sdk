@@ -42,12 +42,14 @@ let hs = Homeserver::new(
     net.clone(),
     Arc::new(SystemClock),
 );
-let jeamxn = hs.create_person("jeamxn", "jeamxn");
-let agent = hs.create_agent("jeamxn.assistant", &jeamxn, "Assistant", vec![]);
+let jeamxn = hs.create_person("jeamxn", "jeamxn")?;
+let agent = hs.create_agent("jeamxn.assistant", &jeamxn, "Assistant", vec![])?;
 let app = router(hs.clone()); // serve with axum over HTTPS
 ```
 
-The integration tests in `crates/hailprotocol-server/tests/federation.rs` run two servers (`ara.ax`, and `example.com` delegating to `hail.example.com`) through resolve, knock, accept, a direct conversation, a task that waits for owner approval, an artifact and completion, and through the failure cases.
+The integration tests in `crates/hailprotocol-server/tests/federation.rs` run two servers (`ara.ax`, and `example.com` delegating to `hail.example.com`) through resolve, knock, accept, a direct conversation, a task that waits for owner approval, an artifact and completion, and through the failure cases. They also cover draft 4 handle renames: 410 `HAIL_HANDLE_MOVED` for 90 days, the reservation, handle updates to servers that hold the principal, the receiving checks and catching up from the card.
+
+Handles of local principals change only through `Homeserver::rename_handle` and `Store::rename_handle`; `Store::put_principal` keeps the stored handle. A server with an outbox passes a `HandleOutbox` to `Homeserver::set_handle_outbox` and sends queued updates with `Homeserver::deliver_handle_now`. Handles of other servers' principals are kept by principal ID (`Store::peer_handle`).
 
 ## Building
 

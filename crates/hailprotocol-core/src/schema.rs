@@ -22,7 +22,7 @@ use crate::validate::{
 };
 
 /// Names of the schemas this module knows.
-pub const NAMES: [&str; 17] = [
+pub const NAMES: [&str; 18] = [
     "agent-card",
     "card-extension",
     "conversation-events",
@@ -31,6 +31,7 @@ pub const NAMES: [&str; 17] = [
     "error",
     "event",
     "grant",
+    "handle-update",
     "keys",
     "knock",
     "knock-status",
@@ -55,6 +56,7 @@ pub fn check(name: &str, value: &Value) -> Check {
         "error" => error(value, p),
         "event" => event(value, p),
         "grant" => grant(value, p),
+        "handle-update" => handle_update(value, p),
         "keys" => keys(value, p),
         "knock" => knock(value, p),
         "knock-status" => knock_status(value, p),
@@ -867,6 +869,18 @@ pub fn keys(v: &Value, p: &str) -> Check {
     })?;
     ts(&m["validUntilTs"], &at(p, "validUntilTs"))?;
     key_map(&m["signatures"], &at(p, "signatures"), 1, b64url_sig)
+}
+
+/// `handle-update.json`.
+pub fn handle_update(v: &Value, p: &str) -> Check {
+    let m = object(v, p)?;
+    let keys = ["principalId", "handle", "previousHandle", "changedTs"];
+    required(m, p, &keys)?;
+    only(m, p, &keys)?;
+    principal(&m["principalId"], &at(p, "principalId"))?;
+    handle(&m["handle"], &at(p, "handle"))?;
+    handle(&m["previousHandle"], &at(p, "previousHandle"))?;
+    ts(&m["changedTs"], &at(p, "changedTs"))
 }
 
 /// `resolve.json`.

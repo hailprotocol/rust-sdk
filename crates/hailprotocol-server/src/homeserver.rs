@@ -17,8 +17,8 @@ use hailprotocol_core::keys::{OldVerifyKey, ServerKeys, SigningKey};
 use hailprotocol_core::schema;
 use hailprotocol_core::wire::{
     Approval, Constraints, ContactPolicy, ConversationEvents, ConversationState, Grant, GrantScope,
-    Knock, KnockAnswer, KnockState, KnockStatus, PrincipalKind, Resolve, SendResult, ServerInfo,
-    Software, Transaction, TransactionResult,
+    HandleUpdate, Knock, KnockAnswer, KnockState, KnockStatus, PrincipalKind, Resolve, SendResult,
+    ServerInfo, Software, Transaction, TransactionResult,
 };
 use hailprotocol_core::{
     CONVERSATION_VERSION, ConversationId, ErrorBody, ErrorCode, EventId, FEDERATION_PREFIX,
@@ -29,7 +29,8 @@ use serde_json::{Map, Value, json};
 
 use crate::agent::{Agent, TaskInput};
 use crate::store::{
-    BlockTarget, Conversation, GrantRecord, KnockRecord, Principal, SkillDef, Store, TaskRecord,
+    BlockTarget, Conversation, GrantRecord, HandleRename, KnockRecord, PeerHandle, Principal,
+    SkillDef, Store, TaskRecord,
 };
 
 /// Automatic turns per conversation (spec/08 Section 6).
@@ -39,6 +40,20 @@ pub const KNOCKS_PER_PAIR_PER_DAY: usize = 3;
 /// Knocks per day from one origin server to this server.
 pub const KNOCKS_PER_SERVER_PER_DAY: usize = 100;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long an old handle stays reserved after a rename (spec/02 Section 3).
+pub const MOVED_HANDLE_MS: u64 = 90 * DAY_MS;
+/// How far ahead of this clock a handle update may be (spec/09 Section 6).
+pub const HANDLE_CLOCK_SKEW_MS: u64 = 60 * 1000;
+
+/// Where a homeserver puts handle updates for other servers (spec/09
+/// Section 6). An embedding server writes them to its outbox in the same
+/// transaction as [`Store::rename_handle`]; a worker later calls
+/// [`Homeserver::deliver_handle_now`] and retries. Without one, the
+/// homeserver sends right away and only records failures.
+pub trait HandleOutbox: Send + Sync + 'static {
+    /// Queues one update for `server`.
+    fn queue(&self, server: &ServerName, update: &HandleUpdate);
+}
 const WEEK_MS: u64 = 7 * DAY_MS;
 
 /// Builds an error body.
@@ -201,6 +216,7 @@ pub struct Homeserver {
     owners: Mutex<HashMap<PrincipalId, Option<PrincipalId>>>,
     approvals: Mutex<BTreeMap<TaskId, Waiting>>,
     failures: Mutex<Vec<String>>,
+    handle_outbox: Mutex<Option<Arc<dyn HandleOutbox>>>,
 }
 
 impl std::fmt::Debug for Homeserver {
@@ -262,6 +278,7 @@ impl Homeserver {
             owners: Mutex::new(HashMap::new()),
             approvals: Mutex::new(BTreeMap::new()),
             failures: Mutex::new(Vec::new()),
+            handle_outbox: Mutex::new(None),
         })
     }
 
@@ -400,9 +417,9 @@ impl Homeserver {
         kind: PrincipalKind,
         owner: Option<PrincipalId>,
         name: &str,
-    ) -> PrincipalId {
+    ) -> Result<PrincipalId, Error> {
+        let handle = self.free_handle(localpart, None)?;
         let id = PrincipalId::generate(self.server_name(), self.now());
-        let handle = Handle::new(localpart, self.server_name()).expect("valid localpart");
         let contact_policy = match kind {
             PrincipalKind::Agent => ContactPolicy::Owner,
             _ => ContactPolicy::Knock,
@@ -410,6 +427,7 @@ impl Homeserver {
         self.store.put_principal(Principal {
             id: id.clone(),
             handle,
+            handle_changed_ts: self.now(),
             kind,
             owner,
             name: name.into(),
@@ -420,25 +438,273 @@ impl Homeserver {
             blocks: Vec::new(),
             contacted: Vec::new(),
         });
-        id
+        Ok(id)
     }
 
-    /// Creates a person.
-    pub fn create_person(&self, localpart: &str, name: &str) -> PrincipalId {
+    /// Creates a person. Fails when the handle is taken or reserved.
+    pub fn create_person(&self, localpart: &str, name: &str) -> Result<PrincipalId, Error> {
         self.new_principal(localpart, PrincipalKind::Person, None, name)
     }
 
     /// Creates an agent with contact policy `owner` (spec/08 Section 2).
+    /// Fails when the handle is taken or reserved.
     pub fn create_agent(
         &self,
         localpart: &str,
         owner: &PrincipalId,
         name: &str,
         skills: Vec<SkillDef>,
-    ) -> PrincipalId {
-        let id = self.new_principal(localpart, PrincipalKind::Agent, Some(owner.clone()), name);
+    ) -> Result<PrincipalId, Error> {
+        let id = self.new_principal(localpart, PrincipalKind::Agent, Some(owner.clone()), name)?;
         self.update_principal(&id, |p| p.skills = skills);
-        id
+        Ok(id)
+    }
+
+    /// The handle for `localpart` when no principal but `this` has it or
+    /// holds its reservation.
+    fn free_handle(&self, localpart: &str, this: Option<&PrincipalId>) -> Result<Handle, Error> {
+        let handle = Handle::new(localpart, self.server_name())
+            .map_err(|e| fail(ErrorCode::BadRequest, e.to_string()))?;
+        let taken = self
+            .store
+            .principal_by_handle(&handle)
+            .is_some_and(|p| Some(&p.id) != this)
+            || self
+                .store
+                .moved_handle(&handle)
+                .is_some_and(|m| Some(&m.principal) != this && m.until_ts > self.now());
+        if taken {
+            return Err(fail(
+                ErrorCode::BadRequest,
+                format!("{handle} is taken or reserved"),
+            )
+            .into());
+        }
+        Ok(handle)
+    }
+
+    /// Sets where handle updates go; see [`HandleOutbox`].
+    pub fn set_handle_outbox(&self, outbox: Arc<dyn HandleOutbox>) {
+        *self.handle_outbox.lock().expect("handle outbox") = Some(outbox);
+    }
+
+    /// Renames a local principal (spec/02 Section 3): the old handle is
+    /// reserved for 90 days and every server that holds the principal gets a
+    /// signed handle update (spec/09 Section 6). Renaming an owner does not
+    /// rename its agents; rename each of them with its own call.
+    pub async fn rename_handle(
+        &self,
+        principal: &PrincipalId,
+        localpart: &str,
+    ) -> Result<HandleUpdate, Error> {
+        let p = self.store.principal(principal).ok_or_else(not_found)?;
+        let handle = self.free_handle(localpart, Some(&p.id))?;
+        if handle == p.handle {
+            return Err(fail(ErrorCode::BadRequest, "the handle is the same").into());
+        }
+        let now = self.now();
+        let rename = HandleRename {
+            principal: p.id.clone(),
+            handle: handle.clone(),
+            previous_handle: p.handle.clone(),
+            changed_ts: now.max(p.handle_changed_ts + 1),
+            moved_until_ts: now + MOVED_HANDLE_MS,
+        };
+        let update = HandleUpdate {
+            principal_id: p.id.clone(),
+            handle,
+            previous_handle: rename.previous_handle.clone(),
+            changed_ts: rename.changed_ts,
+        };
+        self.store.rename_handle(rename);
+        self.client.forget(&update.previous_handle);
+        let outbox = self.handle_outbox.lock().expect("handle outbox").clone();
+        for server in self.peers_of(&p.id) {
+            match &outbox {
+                Some(o) => o.queue(&server, &update),
+                None => {
+                    if let Err(e) = self.deliver_handle_now(&server, &update).await {
+                        self.failures
+                            .lock()
+                            .expect("failures")
+                            .push(format!("{server}: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(update)
+    }
+
+    /// Sends one handle update now. Outbox workers call this.
+    pub async fn deliver_handle_now(
+        &self,
+        server: &ServerName,
+        update: &HandleUpdate,
+    ) -> Result<(), ClientError> {
+        self.client.handle_update(server, update).await
+    }
+
+    /// Other servers that hold `principal` by this server's records, sorted:
+    /// the other side of its grants and knocks, the servers it reached out
+    /// to, and the servers with a member in a conversation it is a member of.
+    pub fn peers_of(&self, principal: &PrincipalId) -> Vec<ServerName> {
+        let mut ids: Vec<PrincipalId> = Vec::new();
+        let mut servers = BTreeSet::new();
+        let mut add = |id: &PrincipalId| ids.push(id.clone());
+        for g in self.store.grants_of(principal) {
+            add(&g.grant.issuer);
+            add(&g.grant.grantee);
+            add(&g.grant.agent);
+        }
+        for k in self.store.knocks() {
+            let k = k.knock;
+            if k.from == *principal
+                || k.to == *principal
+                || k.on_behalf_of.as_ref() == Some(principal)
+            {
+                add(&k.from);
+                add(&k.to);
+                if let Some(o) = &k.on_behalf_of {
+                    add(o);
+                }
+            }
+        }
+        for id in self.store.conversation_ids() {
+            let Some(conv) = self.store.conversation(&id) else {
+                continue;
+            };
+            let members = conv.members();
+            if !members.contains_key(principal) {
+                continue;
+            }
+            for m in members.keys() {
+                add(m);
+            }
+            if &id.server_name() != self.server_name() {
+                servers.insert(id.server_name());
+            }
+        }
+        for id in &ids {
+            if !self.is_local(id) {
+                servers.insert(id.server_name());
+            }
+        }
+        if let Some(p) = self.store.principal(principal) {
+            for s in p.contacted {
+                if &s != self.server_name() {
+                    servers.insert(s);
+                }
+            }
+        }
+        servers.into_iter().collect()
+    }
+
+    /// True when this server keeps anything about a principal of another server.
+    fn holds(&self, principal: &PrincipalId) -> bool {
+        self.store.peer_handle(principal).is_some()
+            || !self.store.grants_of(principal).is_empty()
+            || self.store.knocks().iter().any(|k| {
+                k.knock.from == *principal
+                    || k.knock.to == *principal
+                    || k.knock.on_behalf_of.as_ref() == Some(principal)
+            })
+            || self.store.conversation_ids().iter().any(|id| {
+                self.store
+                    .conversation(id)
+                    .is_some_and(|c| c.members().contains_key(principal))
+            })
+    }
+
+    /// Keeps `handle` for a principal of another server when it is newer
+    /// than the one kept (spec/02 Section 3, rule 8). Returns true when it changed.
+    fn learn_handle(&self, principal: &PrincipalId, handle: &Handle, changed_ts: u64) -> bool {
+        if self.is_local(principal) || handle.server_name() != principal.server_name() {
+            return false;
+        }
+        let kept = self.store.peer_handle(principal);
+        if kept
+            .as_ref()
+            .is_some_and(|k| k.changed_ts >= changed_ts || &k.handle == handle)
+        {
+            return false;
+        }
+        self.store.put_peer_handle(PeerHandle {
+            principal: principal.clone(),
+            handle: handle.clone(),
+            changed_ts,
+        });
+        self.client.forget_principal(principal);
+        true
+    }
+
+    /// The handle shown for a principal: its own for a local one, the kept
+    /// one for a remote one.
+    pub fn handle_of(&self, principal: &PrincipalId) -> Option<Handle> {
+        if self.is_local(principal) {
+            self.store.principal(principal).map(|p| p.handle)
+        } else {
+            self.store.peer_handle(principal).map(|p| p.handle)
+        }
+    }
+
+    /// Fetches the signed card of a principal of another server and catches
+    /// up its handle (spec/02 Section 3, rule 8).
+    pub async fn peer_card(
+        &self,
+        principal: &PrincipalId,
+    ) -> Result<(AgentCard, HailParams), ClientError> {
+        let (card, params) = self.client.card(principal).await?;
+        self.learn_handle(principal, &params.handle, self.now());
+        Ok((card, params))
+    }
+
+    /// Resolves a handle of another server and catches up the handle kept
+    /// for the principal it names (spec/02 Section 3, rule 8).
+    pub async fn resolve_handle(&self, handle: &Handle) -> Result<Resolve, ClientError> {
+        let answer = self.client.resolve(handle).await?;
+        self.learn_handle(&answer.principal_id, &answer.handle, self.now());
+        Ok(answer)
+    }
+
+    /// `POST principals/{id}/handle` from an authenticated origin (spec/09 Section 6).
+    pub fn receive_handle_update(
+        &self,
+        origin: &ServerName,
+        principal: &str,
+        body: &Value,
+    ) -> Result<Value, ErrorBody> {
+        schema::handle_update(body, "").map_err(|e| fail(ErrorCode::BadRequest, e.to_string()))?;
+        let update: HandleUpdate = serde_json::from_value(body.clone())
+            .map_err(|e| fail(ErrorCode::BadRequest, e.to_string()))?;
+        if update.principal_id.as_str() != principal {
+            return Err(fail(
+                ErrorCode::BadRequest,
+                "principalId does not match the path",
+            ));
+        }
+        let server = update.principal_id.server_name();
+        if &server != origin {
+            return Err(fail(
+                ErrorCode::Forbidden,
+                "the principal is not on the origin server",
+            ));
+        }
+        if update.handle.server_name() != server
+            || update.previous_handle.server_name() != server
+            || update.handle == update.previous_handle
+        {
+            return Err(fail(
+                ErrorCode::BadRequest,
+                "handles must be two different handles of the principal's server",
+            ));
+        }
+        if update.changed_ts > self.now() + HANDLE_CLOCK_SKEW_MS {
+            return Err(fail(ErrorCode::BadRequest, "changedTs is in the future"));
+        }
+        if self.holds(&update.principal_id) {
+            self.learn_handle(&update.principal_id, &update.handle, update.changed_ts);
+        }
+        Ok(json!({}))
     }
 
     /// Registers the code that performs tasks for a local agent.
@@ -555,6 +821,7 @@ impl Homeserver {
             return Ok(o.clone());
         }
         let (_, params) = self.client.card(p).await?;
+        self.learn_handle(p, &params.handle, self.now());
         let owner = match params.kind {
             PrincipalKind::Agent => params.owner,
             _ => None,
@@ -571,10 +838,25 @@ impl Homeserver {
     /// `GET resolve/{handle}` for a signed caller.
     pub fn answer_resolve(&self, handle: &str, origin: &ServerName) -> Result<Resolve, ErrorBody> {
         let handle = Handle::parse(handle).map_err(|_| not_found())?;
-        let p = self
-            .store
-            .principal_by_handle(&handle)
-            .ok_or_else(not_found)?;
+        let Some(p) = self.store.principal_by_handle(&handle) else {
+            let moved = self
+                .store
+                .moved_handle(&handle)
+                .filter(|m| m.until_ts > self.now())
+                .ok_or_else(not_found)?;
+            let now = self
+                .store
+                .principal(&moved.principal)
+                .filter(|p| self.visible_to(p, Some(origin)))
+                .ok_or_else(not_found)?;
+            let mut body = fail(
+                ErrorCode::HandleMoved,
+                format!("{handle} is now {}", now.handle),
+            );
+            body.extra
+                .insert("handle".into(), Value::String(now.handle.as_str().into()));
+            return Err(body);
+        };
         if !self.visible_to(&p, Some(origin)) {
             return Err(not_found());
         }

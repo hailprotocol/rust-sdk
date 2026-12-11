@@ -111,25 +111,29 @@ fn world() -> World {
     );
     net.serve("hail.example.com", "34.64.20.2", router(example.clone()));
 
-    let krisamin = ara.create_person("krisamin", "krisamin");
-    let krisamin_agent = ara.create_agent(
-        "krisamin.assistant",
-        &krisamin,
-        "Assistant of krisamin",
-        vec![],
-    );
-    let jeamxn = example.create_person("jeamxn", "jeamxn");
-    let jeamxn_agent = example.create_agent(
-        "jeamxn.assistant",
-        &jeamxn,
-        "Assistant of jeamxn",
-        vec![SkillDef {
-            id: SkillId::parse(SKILL).unwrap(),
-            name: "Find a meeting time".into(),
-            description: "Finds a free slot in the calendar of jeamxn.".into(),
-            tags: vec!["calendar".into()],
-        }],
-    );
+    let krisamin = ara.create_person("krisamin", "krisamin").unwrap();
+    let krisamin_agent = ara
+        .create_agent(
+            "krisamin.assistant",
+            &krisamin,
+            "Assistant of krisamin",
+            vec![],
+        )
+        .unwrap();
+    let jeamxn = example.create_person("jeamxn", "jeamxn").unwrap();
+    let jeamxn_agent = example
+        .create_agent(
+            "jeamxn.assistant",
+            &jeamxn,
+            "Assistant of jeamxn",
+            vec![SkillDef {
+                id: SkillId::parse(SKILL).unwrap(),
+                name: "Find a meeting time".into(),
+                description: "Finds a free slot in the calendar of jeamxn.".into(),
+                tags: vec!["calendar".into()],
+            }],
+        )
+        .unwrap();
     example.set_agent(&jeamxn_agent, Arc::new(Scheduler));
     // The owner opens the agent to knocks.
     example
@@ -494,7 +498,8 @@ async fn owner_policy_hides_the_agent() {
     let w = world();
     let hidden = w
         .example
-        .create_agent("jeamxn.private", &w.jeamxn, "Private assistant", vec![]);
+        .create_agent("jeamxn.private", &w.jeamxn, "Private assistant", vec![])
+        .unwrap();
     let handle = Handle::parse("@jeamxn.private:example.com").unwrap();
     let err = w.ara.client().resolve(&handle).await.unwrap_err();
     assert_eq!(err.code(), Some(&ErrorCode::NotFound));
@@ -972,4 +977,557 @@ async fn bare_a2a_callers_follow_the_order_of_checks() {
     )
     .await;
     assert_eq!((a.status, error_code(&a)), (401, ErrorCode::Unauthorized));
+}
+
+// ---- handle renames (spec/02 Section 3, spec/04 Section 2, spec/09 Section 6) ----
+
+const OLD: &str = "@krisamin.assistant:ara.ax";
+const NEW: &str = "@krisamin.helper:ara.ax";
+
+fn h(s: &str) -> Handle {
+    Handle::parse(s).unwrap()
+}
+
+fn remote(e: hailprotocol_client::ClientError) -> (u16, ErrorBody) {
+    match e {
+        hailprotocol_client::ClientError::Remote { status, body } => (status, body),
+        other => panic!("not a remote error: {other}"),
+    }
+}
+
+fn handle_body(w: &World, over: &[(&str, serde_json::Value)]) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "principalId": w.krisamin_agent.as_str(),
+        "handle": NEW,
+        "previousHandle": OLD,
+        "changedTs": w.clock.now_ms(),
+    });
+    for (k, x) in over {
+        v[*k] = x.clone();
+    }
+    v
+}
+
+async fn post_handle(
+    w: &World,
+    signer: &SigningKey,
+    path_principal: &str,
+    body: &serde_json::Value,
+    nonce: &str,
+) -> HttpResponse {
+    let url = format!(
+        "https://hail.example.com/_hail/federation/v1/principals/{}/handle",
+        hailprotocol_client::encode_path(path_principal)
+    );
+    let bytes = serde_json::to_vec(body).unwrap();
+    let now = w.clock.now_ms() / 1000;
+    let mut headers: Vec<(String, String)> = sign_with(
+        signer,
+        "POST",
+        &url,
+        &name("example.com"),
+        &bytes,
+        Window {
+            created: now,
+            expires: now + 300,
+            nonce,
+        },
+    )
+    .pairs()
+    .iter()
+    .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+    .collect();
+    headers.push(("content-type".into(), "application/json".into()));
+    raw(&w.net, "POST", &url, &bytes, headers).await
+}
+
+#[derive(Default)]
+struct Queue(std::sync::Mutex<Vec<(ServerName, hailprotocol_core::wire::HandleUpdate)>>);
+
+impl hailprotocol_server::HandleOutbox for Queue {
+    fn queue(&self, server: &ServerName, update: &hailprotocol_core::wire::HandleUpdate) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((server.clone(), update.clone()));
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_holds_the_principal_gets_the_new_handle_and_keeps_every_right() {
+    let w = world();
+    let (grant_id, conv) = connect(&w, Approval::Auto).await;
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(OLD)));
+    w.clock.advance(1000);
+    let sent = w
+        .ara
+        .rename_handle(&w.krisamin_agent, "krisamin.helper")
+        .await
+        .unwrap();
+    assert_eq!(sent.handle, h(NEW));
+    assert_eq!(sent.previous_handle, h(OLD));
+    assert_eq!(sent.changed_ts, w.clock.now_ms());
+    assert!(w.ara.delivery_failures().is_empty());
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(NEW)));
+    let g = w.example.store().grant(&grant_id).unwrap();
+    assert_eq!(g.grant.grantee, w.krisamin_agent);
+    w.ara
+        .send_text(&w.krisamin_agent, &conv, "still here")
+        .await
+        .unwrap();
+    let host = w.example.conversation(&conv).unwrap();
+    assert!(
+        host.events
+            .iter()
+            .any(|e| e.sender().ok().as_ref() == Some(&w.krisamin_agent)
+                && e.event_type() == "hail.message"
+                && serde_json::Value::Object(e.content().clone())
+                    .to_string()
+                    .contains("still here")),
+        "the renamed agent still sends"
+    );
+}
+
+#[tokio::test]
+async fn resolve_on_the_old_handle_answers_410_for_90_days() {
+    let w = world();
+    connect(&w, Approval::Auto).await;
+    w.ara
+        .rename_handle(&w.krisamin_agent, "krisamin.helper")
+        .await
+        .unwrap();
+    let (status, body) = remote(w.example.client().resolve(&h(OLD)).await.unwrap_err());
+    assert_eq!((status, body.code.clone()), (410, ErrorCode::HandleMoved));
+    assert_eq!(body.extra.get("handle"), Some(&serde_json::json!(NEW)));
+    assert!(body.message.contains("krisamin.helper"));
+    let now = w.example.client().resolve(&h(NEW)).await.unwrap();
+    assert_eq!(now.principal_id, w.krisamin_agent);
+
+    let taken = w
+        .ara
+        .create_agent("krisamin.assistant", &w.krisamin, "Another", vec![])
+        .unwrap_err();
+    assert_eq!(code(&taken), ErrorCode::BadRequest);
+    w.clock.advance(hailprotocol_server::MOVED_HANDLE_MS);
+    let (status, _) = remote(w.example.client().resolve(&h(OLD)).await.unwrap_err());
+    assert_eq!(status, 404);
+    let other = w
+        .ara
+        .create_agent("krisamin.assistant", &w.krisamin, "Another", vec![])
+        .unwrap();
+    assert_ne!(other, w.krisamin_agent);
+}
+
+#[tokio::test]
+async fn a_moved_handle_of_a_hidden_principal_answers_the_same_404() {
+    let w = world();
+    let hidden = w
+        .ara
+        .create_agent("krisamin.private", &w.krisamin, "Private", vec![])
+        .unwrap();
+    w.ara
+        .rename_handle(&hidden, "krisamin.quiet")
+        .await
+        .unwrap();
+    let (a_status, a) = remote(
+        w.example
+            .client()
+            .resolve(&h("@krisamin.private:ara.ax"))
+            .await
+            .unwrap_err(),
+    );
+    let (b_status, b) = remote(
+        w.example
+            .client()
+            .resolve(&h("@nobody:ara.ax"))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!((a_status, &a), (b_status, &b));
+    assert_eq!(a.code, ErrorCode::NotFound);
+    assert!(a.extra.get("handle").is_none());
+}
+
+#[tokio::test]
+async fn the_client_does_not_cache_a_moved_answer_and_forgets_renamed_handles() {
+    let w = world();
+    connect(&w, Approval::Auto).await;
+    let first = w.example.client().resolve(&h(OLD)).await.unwrap();
+    assert_eq!(first.principal_id, w.krisamin_agent);
+    w.ara
+        .rename_handle(&w.krisamin_agent, "krisamin.helper")
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let (status, _) = remote(w.example.client().resolve(&h(OLD)).await.unwrap_err());
+        assert_eq!(status, 410);
+    }
+}
+
+#[tokio::test]
+async fn a_rename_reaches_only_servers_that_hold_the_principal_through_the_outbox() {
+    let w = world();
+    let queue = Arc::new(Queue::default());
+    w.ara.set_handle_outbox(queue.clone());
+    let lonely = w
+        .ara
+        .create_agent("krisamin.lonely", &w.krisamin, "Lonely", vec![])
+        .unwrap();
+    w.ara
+        .rename_handle(&lonely, "krisamin.alone")
+        .await
+        .unwrap();
+    assert!(queue.0.lock().unwrap().is_empty());
+    connect(&w, Approval::Auto).await;
+    let u = w
+        .ara
+        .rename_handle(&w.krisamin_agent, "krisamin.helper")
+        .await
+        .unwrap();
+    assert_eq!(
+        queue.0.lock().unwrap().clone(),
+        vec![(name("example.com"), u.clone())]
+    );
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(OLD)));
+    w.ara
+        .deliver_handle_now(&name("example.com"), &u)
+        .await
+        .unwrap();
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(NEW)));
+}
+
+#[tokio::test]
+async fn a_server_that_missed_the_update_catches_up_from_the_card() {
+    let w = world();
+    w.ara.set_handle_outbox(Arc::new(Queue::default()));
+    connect(&w, Approval::Auto).await;
+    w.ara
+        .rename_handle(&w.krisamin_agent, "krisamin.helper")
+        .await
+        .unwrap();
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(OLD)));
+    w.clock.advance(1000);
+    let (_, params) = w.example.peer_card(&w.krisamin_agent).await.unwrap();
+    assert_eq!(params.principal_id, w.krisamin_agent);
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(NEW)));
+    w.clock.advance(1000);
+    let late = handle_body(
+        &w,
+        &[
+            ("handle", serde_json::json!(OLD)),
+            ("previousHandle", serde_json::json!(NEW)),
+            ("changedTs", serde_json::json!(w.clock.now_ms() - 5000)),
+        ],
+    );
+    let answer = post_handle(
+        &w,
+        &key("ara.ax", "ed25519:2026a"),
+        w.krisamin_agent.as_str(),
+        &late,
+        "nonce-handle-late-0001",
+    )
+    .await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(NEW)));
+}
+
+#[tokio::test]
+async fn put_principal_keeps_the_stored_handle() {
+    let w = world();
+    let before = w.ara.store().principal(&w.krisamin_agent).unwrap();
+    w.ara
+        .rename_handle(&w.krisamin_agent, "krisamin.helper")
+        .await
+        .unwrap();
+    let mut stale = before.clone();
+    stale.name = "Renamed while stale".into();
+    w.ara.store().put_principal(stale);
+    let after = w.ara.store().principal(&w.krisamin_agent).unwrap();
+    assert_eq!(after.handle, h(NEW));
+    assert_eq!(after.name, "Renamed while stale");
+    assert!(w.ara.store().principal_by_handle(&h(OLD)).is_none());
+    assert_eq!(
+        w.ara.store().moved_handle(&h(OLD)).unwrap().principal,
+        w.krisamin_agent
+    );
+}
+
+#[tokio::test]
+async fn a_handle_update_checks_path_origin_handles_and_clock() {
+    let w = world();
+    connect(&w, Approval::Auto).await;
+    let ara_key = key("ara.ax", "ed25519:2026a");
+    let cases: Vec<(&str, SigningKey, String, serde_json::Value, u16, ErrorCode)> = vec![
+        (
+            "path",
+            ara_key.clone(),
+            w.krisamin.as_str().into(),
+            handle_body(&w, &[]),
+            400,
+            ErrorCode::BadRequest,
+        ),
+        (
+            "origin",
+            key("example.com", "ed25519:2026a"),
+            w.krisamin_agent.as_str().into(),
+            handle_body(&w, &[]),
+            403,
+            ErrorCode::Forbidden,
+        ),
+        (
+            "other principal",
+            ara_key.clone(),
+            w.jeamxn_agent.as_str().into(),
+            handle_body(
+                &w,
+                &[
+                    ("principalId", serde_json::json!(w.jeamxn_agent.as_str())),
+                    ("handle", serde_json::json!("@jeamxn.helper:example.com")),
+                    (
+                        "previousHandle",
+                        serde_json::json!("@jeamxn.assistant:example.com"),
+                    ),
+                ],
+            ),
+            403,
+            ErrorCode::Forbidden,
+        ),
+        (
+            "handle elsewhere",
+            ara_key.clone(),
+            w.krisamin_agent.as_str().into(),
+            handle_body(
+                &w,
+                &[("handle", serde_json::json!("@krisamin.helper:example.com"))],
+            ),
+            400,
+            ErrorCode::BadRequest,
+        ),
+        (
+            "same handles",
+            ara_key.clone(),
+            w.krisamin_agent.as_str().into(),
+            handle_body(&w, &[("handle", serde_json::json!(OLD))]),
+            400,
+            ErrorCode::BadRequest,
+        ),
+        (
+            "future",
+            ara_key.clone(),
+            w.krisamin_agent.as_str().into(),
+            handle_body(
+                &w,
+                &[("changedTs", serde_json::json!(w.clock.now_ms() + 61_000))],
+            ),
+            400,
+            ErrorCode::BadRequest,
+        ),
+        (
+            "shape",
+            ara_key.clone(),
+            w.krisamin_agent.as_str().into(),
+            handle_body(&w, &[("extra", serde_json::json!(1))]),
+            400,
+            ErrorCode::BadRequest,
+        ),
+    ];
+    for (i, (label, signer, path, body, status, code)) in cases.into_iter().enumerate() {
+        let answer = post_handle(
+            &w,
+            &signer,
+            &path,
+            &body,
+            &format!("nonce-handle-case-{i:04}"),
+        )
+        .await;
+        assert_eq!(
+            (answer.status, error_code(&answer)),
+            (status, code),
+            "{label}"
+        );
+    }
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(OLD)));
+    let ok = post_handle(
+        &w,
+        &ara_key,
+        w.krisamin_agent.as_str(),
+        &handle_body(
+            &w,
+            &[("changedTs", serde_json::json!(w.clock.now_ms() + 60_000))],
+        ),
+        "nonce-handle-ok-0001",
+    )
+    .await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ok.body).unwrap(),
+        serde_json::json!({})
+    );
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(NEW)));
+}
+
+#[tokio::test]
+async fn a_handle_update_with_a_broken_signature_answers_401() {
+    let w = world();
+    connect(&w, Approval::Auto).await;
+    let url = format!(
+        "https://hail.example.com/_hail/federation/v1/principals/{}/handle",
+        hailprotocol_client::encode_path(w.krisamin_agent.as_str())
+    );
+    let bytes = serde_json::to_vec(&handle_body(&w, &[])).unwrap();
+    let now = w.clock.now_ms() / 1000;
+    let mut headers: Vec<(String, String)> = sign_with(
+        &key("ara.ax", "ed25519:2026a"),
+        "POST",
+        &url,
+        &name("example.com"),
+        &bytes,
+        Window {
+            created: now,
+            expires: now + 300,
+            nonce: "nonce-handle-broken1",
+        },
+    )
+    .pairs()
+    .iter()
+    .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+    .collect();
+    for (n, v) in headers.iter_mut() {
+        if n.eq_ignore_ascii_case("signature") {
+            let c = if v.as_bytes()[8] == b'A' { "B" } else { "A" };
+            v.replace_range(8..9, c);
+        }
+    }
+    headers.push(("content-type".into(), "application/json".into()));
+    let answer = raw(&w.net, "POST", &url, &bytes, headers).await;
+    assert_eq!(answer.status, 401);
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(OLD)));
+}
+
+#[tokio::test]
+async fn an_older_or_equal_handle_update_is_ignored_and_an_unknown_principal_stores_nothing() {
+    let w = world();
+    connect(&w, Approval::Auto).await;
+    let k = key("ara.ax", "ed25519:2026a");
+    w.clock.advance(1000);
+    let t = w.clock.now_ms();
+    let send = |body: serde_json::Value, nonce: &'static str| {
+        let w = &w;
+        let k = k.clone();
+        async move {
+            post_handle(w, &k, w.krisamin_agent.as_str(), &body, nonce)
+                .await
+                .status
+        }
+    };
+    assert_eq!(
+        send(
+            handle_body(&w, &[("changedTs", serde_json::json!(t))]),
+            "nonce-handle-mono-0001"
+        )
+        .await,
+        200
+    );
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(NEW)));
+    let older = |ts: u64| {
+        handle_body(
+            &w,
+            &[
+                ("handle", serde_json::json!("@krisamin.older:ara.ax")),
+                ("previousHandle", serde_json::json!(NEW)),
+                ("changedTs", serde_json::json!(ts)),
+            ],
+        )
+    };
+    assert_eq!(send(older(t - 1), "nonce-handle-mono-0002").await, 200);
+    assert_eq!(send(older(t), "nonce-handle-mono-0003").await, 200);
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(NEW)));
+
+    let stranger = "@~01M9ZZZZZZZZZZZZZZZZZZZZZZ:ara.ax";
+    let answer = post_handle(
+        &w,
+        &k,
+        stranger,
+        &handle_body(
+            &w,
+            &[
+                ("principalId", serde_json::json!(stranger)),
+                ("handle", serde_json::json!("@x.new:ara.ax")),
+                ("previousHandle", serde_json::json!("@x:ara.ax")),
+            ],
+        ),
+        "nonce-handle-mono-0004",
+    )
+    .await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(
+        w.example.handle_of(&PrincipalId::parse(stranger).unwrap()),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_moved_answer_pointing_to_another_server_or_another_principal_is_refused() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let w = world();
+    let krisamin = w.krisamin.as_str().to_owned();
+    let router = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let krisamin = krisamin.clone();
+        async move {
+            let path = uri.path().to_owned();
+            let (status, body) = if path.ends_with("/resolve/%40moved%3Aother.example.com") {
+                (
+                    StatusCode::GONE,
+                    serde_json::json!({"code": "HAIL_HANDLE_MOVED", "message": "moved", "handle": "@krisamin:ara.ax"}),
+                )
+            } else if path.ends_with("/resolve/%40self%3Aother.example.com") {
+                (
+                    StatusCode::GONE,
+                    serde_json::json!({"code": "HAIL_HANDLE_MOVED", "message": "moved", "handle": "@self:other.example.com"}),
+                )
+            } else if path.ends_with("/resolve/%40taken%3Aother.example.com") {
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "handle": "@taken:other.example.com",
+                        "principalId": krisamin,
+                        "kind": "person",
+                        "cardUrl": "https://ara.ax/x"
+                    }),
+                )
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({"code": "HAIL_NOT_FOUND", "message": "Not found"}),
+                )
+            };
+            (
+                status,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                body.to_string(),
+            )
+                .into_response()
+        }
+    });
+    w.net.serve("other.example.com", "34.64.30.1", router);
+    for moved in ["@moved:other.example.com", "@self:other.example.com"] {
+        let (status, body) = remote(w.ara.client().resolve(&h(moved)).await.unwrap_err());
+        assert_eq!(
+            (status, body.code.clone()),
+            (404, ErrorCode::NotFound),
+            "{moved}"
+        );
+        assert!(body.extra.get("handle").is_none());
+    }
+    let taken = w
+        .ara
+        .client()
+        .resolve(&h("@taken:other.example.com"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(taken, hailprotocol_client::ClientError::BadAnswer(_)),
+        "{taken}"
+    );
 }

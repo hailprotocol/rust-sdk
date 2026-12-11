@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 use hailprotocol_core::card::{AgentCard, HailParams};
 use hailprotocol_core::keys::{ServerKeys, SigningKey};
 use hailprotocol_core::wire::{
-    ConversationEvents, ConversationState, Knock, KnockStatus, Resolve, ServerInfo, Transaction,
-    TransactionResult,
+    ConversationEvents, ConversationState, HandleUpdate, Knock, KnockStatus, Resolve, ServerInfo,
+    Transaction, TransactionResult,
 };
 use hailprotocol_core::{
-    ConversationId, ErrorBody, FEDERATION_PREFIX, Handle, Opaque, PrincipalId, ServerName,
+    ConversationId, ErrorBody, ErrorCode, FEDERATION_PREFIX, Handle, Opaque, PrincipalId,
+    ServerName,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::de::DeserializeOwned;
@@ -180,18 +181,44 @@ impl Client {
         self.keys.lock().expect("keys").remove(server);
     }
 
-    /// `GET resolve/{handle}`, cached for at most an hour.
+    /// `GET resolve/{handle}`, cached for at most an hour. A moved handle is
+    /// [`ClientError::Remote`] with `HAIL_HANDLE_MOVED` and the new handle in
+    /// the body field `handle`; a new handle on another server, or the same
+    /// handle, is treated as `HAIL_NOT_FOUND` (spec/04 Section 2). Errors are
+    /// never cached.
     pub async fn resolve(&self, handle: &Handle) -> Result<Resolve, ClientError> {
         let now = self.clock.now_ms();
-        if let Some((answer, until)) = self.resolved.lock().expect("resolve").get(handle)
-            && now < *until
         {
-            return Ok(answer.clone());
+            let mut cache = self.resolved.lock().expect("resolve");
+            if let Some((answer, until)) = cache.get(handle) {
+                if now < *until {
+                    return Ok(answer.clone());
+                }
+                cache.remove(handle);
+            }
         }
+        let server = handle.server_name();
         let path = format!("resolve/{}", encode_path(handle.as_str()));
-        let answer: Resolve = self
-            .call(&handle.server_name(), "GET", &path, None, true)
-            .await?;
+        let answer: Resolve = match self.call(&server, "GET", &path, None, true).await {
+            Ok(a) => a,
+            Err(ClientError::Remote { body, .. }) if body.code == ErrorCode::HandleMoved => {
+                let moved_to = body
+                    .extra
+                    .get("handle")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Handle::parse(s).ok());
+                return match moved_to {
+                    Some(h) if h.server_name() == server && &h != handle => {
+                        Err(ClientError::Remote { status: 410, body })
+                    }
+                    _ => Err(ClientError::Remote {
+                        status: 404,
+                        body: ErrorBody::new(ErrorCode::NotFound, "Not found"),
+                    }),
+                };
+            }
+            Err(e) => return Err(e),
+        };
         if &answer.handle != handle || answer.principal_id.server_name() != handle.server_name() {
             return Err(ClientError::BadAnswer(
                 "resolve answer names another principal".into(),
@@ -202,6 +229,34 @@ impl Client {
             .expect("resolve")
             .insert(handle.clone(), (answer.clone(), now + RESOLVE_CACHE_MS));
         Ok(answer)
+    }
+
+    /// Drops the cached `resolve` answer of `handle`.
+    pub fn forget(&self, handle: &Handle) {
+        self.resolved.lock().expect("resolve").remove(handle);
+    }
+
+    /// Drops every cached `resolve` answer that names `principal`.
+    pub fn forget_principal(&self, principal: &PrincipalId) {
+        self.resolved
+            .lock()
+            .expect("resolve")
+            .retain(|_, (answer, _)| &answer.principal_id != principal);
+    }
+
+    /// `POST principals/{id}/handle` (spec/09 Section 6).
+    pub async fn handle_update(
+        &self,
+        server: &ServerName,
+        update: &HandleUpdate,
+    ) -> Result<(), ClientError> {
+        let body = serde_json::to_vec(update).expect("handle update serializes");
+        let path = format!(
+            "principals/{}/handle",
+            encode_path(update.principal_id.as_str())
+        );
+        let _: serde_json::Value = self.call(server, "POST", &path, Some(body), true).await?;
+        Ok(())
     }
 
     /// `GET principals/{id}/card`, signed, and checked against the server key.

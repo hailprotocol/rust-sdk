@@ -35,13 +35,16 @@ pub enum BlockTarget {
     Server(ServerName),
 }
 
-/// A local principal.
+/// A local principal. `handle` and `handle_changed_ts` change only through
+/// [`Store::rename_handle`]; [`Store::put_principal`] keeps the stored ones.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Principal {
     /// Permanent ID.
     pub id: PrincipalId,
     /// Current handle.
     pub handle: Handle,
+    /// When `handle` was given, as `changedTs` of the handle update (spec/09 Section 6).
+    pub handle_changed_ts: u64,
     /// Kind.
     pub kind: PrincipalKind,
     /// Owner, for agents.
@@ -61,6 +64,44 @@ pub struct Principal {
     /// Servers this principal has reached out to. They may read its card
     /// even when it is hidden, so they can check its owner.
     pub contacted: Vec<ServerName>,
+}
+
+/// An old handle, reserved for 90 days after a rename (spec/02 Section 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedHandle {
+    /// The old handle.
+    pub handle: Handle,
+    /// The principal that had it.
+    pub principal: PrincipalId,
+    /// End of the reservation.
+    pub until_ts: u64,
+}
+
+/// One rename, as [`Store::rename_handle`] applies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandleRename {
+    /// The renamed principal.
+    pub principal: PrincipalId,
+    /// Its new handle.
+    pub handle: Handle,
+    /// The handle it had.
+    pub previous_handle: Handle,
+    /// When it was renamed.
+    pub changed_ts: u64,
+    /// End of the reservation of `previous_handle`.
+    pub moved_until_ts: u64,
+}
+
+/// The handle shown for a principal of another server, with the time it
+/// changed (spec/02 Section 3, rule 8). Keyed by the principal ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerHandle {
+    /// The principal, on another server.
+    pub principal: PrincipalId,
+    /// The handle to show.
+    pub handle: Handle,
+    /// `changedTs` of the update it came from, or when it was fetched.
+    pub changed_ts: u64,
 }
 
 /// A knock received by this server.
@@ -201,10 +242,21 @@ impl Conversation {
 pub trait Store: Send + Sync + 'static {
     /// A local principal.
     fn principal(&self, id: &PrincipalId) -> Option<Principal>;
-    /// A local principal by handle.
+    /// The local principal that has `handle` now. Old handles are in [`Self::moved_handle`].
     fn principal_by_handle(&self, handle: &Handle) -> Option<Principal>;
     /// Saves a principal.
     fn put_principal(&self, principal: Principal);
+    /// Applies a rename at once: the principal gets `handle` and
+    /// `changed_ts`, `previous_handle` is reserved until `moved_until_ts`, and
+    /// a reservation of `handle` held by the same principal ends. The
+    /// homeserver has checked that no other principal holds `handle`.
+    fn rename_handle(&self, rename: HandleRename);
+    /// The reservation of an old handle, expired or not.
+    fn moved_handle(&self, handle: &Handle) -> Option<MovedHandle>;
+    /// The handle shown for a principal of another server.
+    fn peer_handle(&self, principal: &PrincipalId) -> Option<PeerHandle>;
+    /// Keeps the handle shown for a principal of another server.
+    fn put_peer_handle(&self, peer: PeerHandle);
     /// A received knock.
     fn knock(&self, id: &Opaque) -> Option<KnockRecord>;
     /// Saves a knock.
@@ -217,6 +269,8 @@ pub trait Store: Send + Sync + 'static {
     fn put_grant(&self, grant: GrantRecord);
     /// Grants that open `agent`.
     fn grants_for_agent(&self, agent: &PrincipalId) -> Vec<GrantRecord>;
+    /// Grants where `principal` is the issuer, the grantee or the agent.
+    fn grants_of(&self, principal: &PrincipalId) -> Vec<GrantRecord>;
     /// A conversation.
     fn conversation(&self, id: &ConversationId) -> Option<Conversation>;
     /// Saves a conversation.
@@ -236,6 +290,8 @@ struct State {
     grants: HashMap<GrantId, GrantRecord>,
     conversations: HashMap<ConversationId, Conversation>,
     transactions: HashMap<(ServerName, String), Value>,
+    moved: HashMap<Handle, MovedHandle>,
+    peers: HashMap<PrincipalId, PeerHandle>,
 }
 
 /// A [`Store`] in memory.
@@ -268,8 +324,47 @@ impl Store for MemoryStore {
     fn principal_by_handle(&self, handle: &Handle) -> Option<Principal> {
         self.with(|s| s.principals.values().find(|p| &p.handle == handle).cloned())
     }
-    fn put_principal(&self, principal: Principal) {
-        self.with(|s| s.principals.insert(principal.id.clone(), principal));
+    fn put_principal(&self, mut principal: Principal) {
+        self.with(|s| {
+            if let Some(stored) = s.principals.get(&principal.id) {
+                principal.handle = stored.handle.clone();
+                principal.handle_changed_ts = stored.handle_changed_ts;
+            }
+            s.principals.insert(principal.id.clone(), principal)
+        });
+    }
+    fn rename_handle(&self, rename: HandleRename) {
+        self.with(|s| {
+            let p = s
+                .principals
+                .get_mut(&rename.principal)
+                .expect("the renamed principal exists");
+            p.handle = rename.handle.clone();
+            p.handle_changed_ts = rename.changed_ts;
+            if s.moved
+                .get(&rename.handle)
+                .is_some_and(|m| m.principal == rename.principal)
+            {
+                s.moved.remove(&rename.handle);
+            }
+            s.moved.insert(
+                rename.previous_handle.clone(),
+                MovedHandle {
+                    handle: rename.previous_handle,
+                    principal: rename.principal,
+                    until_ts: rename.moved_until_ts,
+                },
+            );
+        });
+    }
+    fn moved_handle(&self, handle: &Handle) -> Option<MovedHandle> {
+        self.with(|s| s.moved.get(handle).cloned())
+    }
+    fn peer_handle(&self, principal: &PrincipalId) -> Option<PeerHandle> {
+        self.with(|s| s.peers.get(principal).cloned())
+    }
+    fn put_peer_handle(&self, peer: PeerHandle) {
+        self.with(|s| s.peers.insert(peer.principal.clone(), peer));
     }
     fn knock(&self, id: &Opaque) -> Option<KnockRecord> {
         self.with(|s| s.knocks.get(id).cloned())
@@ -291,6 +386,19 @@ impl Store for MemoryStore {
             s.grants
                 .values()
                 .filter(|g| &g.grant.agent == agent)
+                .cloned()
+                .collect()
+        })
+    }
+    fn grants_of(&self, principal: &PrincipalId) -> Vec<GrantRecord> {
+        self.with(|s| {
+            s.grants
+                .values()
+                .filter(|g| {
+                    &g.grant.issuer == principal
+                        || &g.grant.grantee == principal
+                        || &g.grant.agent == principal
+                })
                 .cloned()
                 .collect()
         })

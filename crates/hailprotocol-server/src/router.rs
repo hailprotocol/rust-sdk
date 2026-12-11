@@ -132,6 +132,28 @@ async fn card(
     reply(StatusCode::OK, hs.answer_card(&principal, origin.as_ref()))
 }
 
+async fn handle_update(
+    State(hs): Hs,
+    Path(principal): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let s = match signed(&hs, &method, &uri, &headers, &body).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let value = match parse_json(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    reply(
+        StatusCode::OK,
+        hs.receive_handle_update(&s.origin, &principal, &value),
+    )
+}
+
 async fn knock(
     State(hs): Hs,
     method: Method,
@@ -299,6 +321,7 @@ pub fn router(hs: Arc<Homeserver>) -> Router {
         .route("/keys", get(keys))
         .route("/resolve/{handle}", get(resolve))
         .route("/principals/{principal}/card", get(card))
+        .route("/principals/{principal}/handle", post(handle_update))
         .route("/knock", post(knock))
         .route("/knock/{id}", get(knock_status))
         .route("/send/{txn}", put(send))

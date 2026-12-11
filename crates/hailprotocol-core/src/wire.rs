@@ -106,6 +106,20 @@ pub struct Resolve {
     pub extra: Map<String, Value>,
 }
 
+/// `POST principals/{principalId}/handle` body (spec/09 Section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HandleUpdate {
+    /// The renamed principal.
+    pub principal_id: PrincipalId,
+    /// Its new handle.
+    pub handle: Handle,
+    /// The handle it had before, for display.
+    pub previous_handle: Handle,
+    /// When it was renamed, Unix milliseconds. Larger wins.
+    pub changed_ts: u64,
+}
+
 /// `POST knock` body.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
