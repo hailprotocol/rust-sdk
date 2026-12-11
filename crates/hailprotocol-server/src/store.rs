@@ -230,12 +230,99 @@ impl Conversation {
             .unwrap_or_else(|| "shared".into())
     }
 
+    /// The pair of a `direct` conversation: its creator and the principal it
+    /// invited (spec/06 Section 1.1).
+    pub fn pair(&self) -> Option<(PrincipalId, PrincipalId)> {
+        let create = self
+            .events
+            .iter()
+            .find(|e| e.event_type() == "hail.conversation.create")?;
+        if create.content_str("kind") != Some("direct") {
+            return None;
+        }
+        let creator = PrincipalId::parse(create.content_str("creator")?).ok()?;
+        let invited = self.events.iter().find_map(|e| {
+            if e.event_type() != "hail.member" || e.content_str("membership") != Some("invite") {
+                return None;
+            }
+            let p = PrincipalId::parse(e.content_str("principal")?).ok()?;
+            (p != creator).then_some(p)
+        })?;
+        Some((creator, invited))
+    }
+
+    /// True if the pair of this `direct` conversation is `a` and `b` in either order.
+    pub fn is_pair(&self, a: &PrincipalId, b: &PrincipalId) -> bool {
+        self.pair()
+            .is_some_and(|(x, y)| (&x == a && &y == b) || (&x == b && &y == a))
+    }
+
+    /// The `hail.conversation.tombstone`, if there is one.
+    pub fn tombstone(&self) -> Option<&Event> {
+        self.events
+            .iter()
+            .find(|e| e.event_type() == "hail.conversation.tombstone")
+    }
+
+    /// The conversation this one was merged into (spec/06 Section 1.1, rule 4).
+    pub fn merged_into(&self) -> Option<ConversationId> {
+        let t = self.tombstone()?;
+        if t.content_str("reason") != Some("merged") {
+            return None;
+        }
+        ConversationId::parse(t.content_str("successor")?).ok()
+    }
+
+    /// True for a `direct` conversation without a tombstone.
+    pub fn is_live_direct(&self) -> bool {
+        self.kind() == Some(hailprotocol_core::content::ConversationKind::Direct)
+            && self.tombstone().is_none()
+    }
+
+    /// `originTs` of `hail.conversation.create`, the first key of the survivor order.
+    pub fn created_ts(&self) -> u64 {
+        self.events
+            .iter()
+            .find(|e| e.event_type() == "hail.conversation.create")
+            .and_then(|e| e.origin_ts().ok())
+            .unwrap_or(u64::MAX)
+    }
+
+    /// The survivor order: the earlier create, then the smaller ID as bytes.
+    pub fn survivor_order(a: &Self, b: &Self) -> std::cmp::Ordering {
+        a.created_ts()
+            .cmp(&b.created_ts())
+            .then_with(|| a.id.as_str().as_bytes().cmp(b.id.as_str().as_bytes()))
+    }
+
     /// True if an event with this ID is stored.
     pub fn has_event(&self, id: &hailprotocol_core::EventId) -> bool {
         self.events
             .iter()
             .any(|e| e.event_id().as_ref() == Some(id))
     }
+}
+
+/// State of a merge this server hosts the losing side of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeState {
+    /// A task in the conversation has not ended yet.
+    Waiting,
+    /// The merge tombstone is stored.
+    Done,
+}
+
+/// A hosted `direct` conversation that loses a merge (spec/06 Section 1.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeRecord {
+    /// The losing conversation.
+    pub conversation: ConversationId,
+    /// The survivor.
+    pub successor: ConversationId,
+    /// Waiting or done.
+    pub state: MergeState,
+    /// When the merge was first asked for.
+    pub since_ts: u64,
 }
 
 /// Storage of a homeserver. Every method is short; implementations use interior mutability.
@@ -277,6 +364,15 @@ pub trait Store: Send + Sync + 'static {
     fn put_conversation(&self, conversation: Conversation);
     /// Every conversation ID.
     fn conversation_ids(&self) -> Vec<ConversationId>;
+    /// Every `direct` conversation, hosted or held, whose pair is `a` and `b`
+    /// in either order. More is fine, less is not; the homeserver checks each.
+    fn directs_of(&self, a: &PrincipalId, b: &PrincipalId) -> Vec<ConversationId>;
+    /// The merge record of a hosted conversation that loses a merge.
+    fn merge(&self, conversation: &ConversationId) -> Option<MergeRecord>;
+    /// Every merge record.
+    fn merges(&self) -> Vec<MergeRecord>;
+    /// Stores a merge record.
+    fn put_merge(&self, merge: MergeRecord);
     /// Stored answer of a transaction.
     fn transaction(&self, origin: &ServerName, txn_id: &str) -> Option<Value>;
     /// Saves the answer of a transaction.
@@ -292,6 +388,7 @@ struct State {
     transactions: HashMap<(ServerName, String), Value>,
     moved: HashMap<Handle, MovedHandle>,
     peers: HashMap<PrincipalId, PeerHandle>,
+    merges: HashMap<ConversationId, MergeRecord>,
 }
 
 /// A [`Store`] in memory.
@@ -414,6 +511,24 @@ impl Store for MemoryStore {
     }
     fn conversation_ids(&self) -> Vec<ConversationId> {
         self.with(|s| s.conversations.keys().cloned().collect())
+    }
+    fn directs_of(&self, a: &PrincipalId, b: &PrincipalId) -> Vec<ConversationId> {
+        self.with(|s| {
+            s.conversations
+                .values()
+                .filter(|c| c.is_pair(a, b))
+                .map(|c| c.id.clone())
+                .collect()
+        })
+    }
+    fn merge(&self, conversation: &ConversationId) -> Option<MergeRecord> {
+        self.with(|s| s.merges.get(conversation).cloned())
+    }
+    fn merges(&self) -> Vec<MergeRecord> {
+        self.with(|s| s.merges.values().cloned().collect())
+    }
+    fn put_merge(&self, merge: MergeRecord) {
+        self.with(|s| s.merges.insert(merge.conversation.clone(), merge));
     }
     fn transaction(&self, origin: &ServerName, txn_id: &str) -> Option<Value> {
         self.with(|s| {

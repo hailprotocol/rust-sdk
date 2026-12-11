@@ -29,8 +29,8 @@ use serde_json::{Map, Value, json};
 
 use crate::agent::{Agent, TaskInput};
 use crate::store::{
-    BlockTarget, Conversation, GrantRecord, HandleRename, KnockRecord, PeerHandle, Principal,
-    SkillDef, Store, TaskRecord,
+    BlockTarget, Conversation, GrantRecord, HandleRename, KnockRecord, MergeRecord, MergeState,
+    PeerHandle, Principal, SkillDef, Store, TaskRecord,
 };
 
 /// Automatic turns per conversation (spec/08 Section 6).
@@ -198,10 +198,32 @@ pub enum OwnerAnswerKind {
     Block,
 }
 
+/// Told when a `direct` conversation was merged into another (spec/06
+/// Section 1.1): on the host right after it stored the merge tombstone, on a
+/// participant right after it stored the one it received, under the
+/// sequencing lock. Move what the server keeps about `merged` to `successor`;
+/// the signed events stay as they are.
+pub trait MergeHook: Send + Sync + 'static {
+    /// `merged` now points at `successor`.
+    fn merged(&self, merged: &ConversationId, successor: &ConversationId);
+}
+
+/// What [`Homeserver::merge_directs`] did for one pair.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeResult {
+    /// The live `direct` conversation of the pair, if there is one.
+    pub survivor: Option<ConversationId>,
+    /// Conversations tombstoned here now.
+    pub merged: Vec<ConversationId>,
+    /// Conversations hosted here that wait for a task to end.
+    pub waiting: Vec<ConversationId>,
+}
+
 /// Work to do after a sequencing step released the host lock.
 enum After {
     FanOut(ConversationId, Vec<Event>),
     RunTask(ConversationId, TaskId),
+    Merge(ConversationId),
 }
 
 /// A Hail homeserver.
@@ -217,6 +239,7 @@ pub struct Homeserver {
     approvals: Mutex<BTreeMap<TaskId, Waiting>>,
     failures: Mutex<Vec<String>>,
     handle_outbox: Mutex<Option<Arc<dyn HandleOutbox>>>,
+    merge_hook: Mutex<Option<Arc<dyn MergeHook>>>,
 }
 
 impl std::fmt::Debug for Homeserver {
@@ -279,6 +302,7 @@ impl Homeserver {
             approvals: Mutex::new(BTreeMap::new()),
             failures: Mutex::new(Vec::new()),
             handle_outbox: Mutex::new(None),
+            merge_hook: Mutex::new(None),
         })
     }
 
@@ -1036,7 +1060,7 @@ impl Homeserver {
             answer: k.answer,
             grant_id: k.grant_id,
             granted_scopes: k.granted_scopes,
-            conversation: k.conversation,
+            conversation: k.conversation.map(|c| self.follow_merges(c)),
         })
     }
 
@@ -1050,8 +1074,10 @@ impl Homeserver {
             .collect()
     }
 
-    /// Owner action: answers a knock. An accept makes a grant and invites the
-    /// sender into a new direct conversation hosted here.
+    /// Owner action: answers a knock. An accept makes a grant and puts the
+    /// sender in the direct conversation of the pair: the live one when there
+    /// is one, whichever side started it, otherwise a new one hosted here
+    /// (spec/06 Section 1.1, spec/08 Section 3).
     pub async fn answer_knock(
         &self,
         owner: &PrincipalId,
@@ -1108,7 +1134,10 @@ impl Homeserver {
             used: false,
             task_times: Vec::new(),
         });
-        let conversation = self.create_direct(&agent.id, &k.knock.from).await?;
+        let conversation = match self.reuse_direct(&agent.id, &k.knock.from).await? {
+            Some(c) => c,
+            None => self.create_direct(&agent.id, &k.knock.from).await?,
+        };
         k.state = KnockState::Accepted;
         k.answer = Some(wire_answer);
         k.grant_id = Some(grant.grant_id);
@@ -1215,6 +1244,188 @@ impl Homeserver {
         Ok(ev)
     }
 
+    /// Sets the hook told about merges.
+    pub fn set_merge_hook(&self, hook: Arc<dyn MergeHook>) {
+        *self.merge_hook.lock().expect("merge hook") = Some(hook);
+    }
+
+    fn tell_merged(&self, merged: &ConversationId, successor: &ConversationId) {
+        let hook = self.merge_hook.lock().expect("merge hook").clone();
+        if let Some(h) = hook {
+            h.merged(merged, successor);
+        }
+    }
+
+    /// The live `direct` conversations of a pair, survivor first.
+    fn live_directs(&self, a: &PrincipalId, b: &PrincipalId) -> Vec<Conversation> {
+        let mut live: Vec<Conversation> = self
+            .store
+            .directs_of(a, b)
+            .iter()
+            .filter_map(|id| self.store.conversation(id))
+            .filter(|c| c.is_live_direct() && c.is_pair(a, b))
+            .collect();
+        live.sort_by(Conversation::survivor_order);
+        live
+    }
+
+    /// The live direct conversation of the pair, with both of them back in it.
+    async fn reuse_direct(
+        &self,
+        agent: &PrincipalId,
+        other: &PrincipalId,
+    ) -> Result<Option<ConversationId>, Error> {
+        let Some(conv) = self.live_directs(agent, other).into_iter().next() else {
+            return Ok(None);
+        };
+        if &conv.id.server_name() == self.server_name() {
+            if !conv.is_joined(other) && !conv.is_invited(other) && conv.is_joined(agent) {
+                let member = Member {
+                    membership: Membership::Invite,
+                    principal: other.clone(),
+                    reason: None,
+                    extra: Map::new(),
+                };
+                self.send_event(
+                    agent,
+                    &conv.id,
+                    "hail.member",
+                    content::to_content(&member),
+                    None,
+                )
+                .await?;
+            }
+        } else if !conv.is_joined(agent) && conv.is_invited(agent) {
+            self.join(agent, &conv.id).await?;
+        }
+        Ok(Some(conv.id))
+    }
+
+    /// Follows merge tombstones to the live conversation, at most 8 steps.
+    fn follow_merges(&self, id: ConversationId) -> ConversationId {
+        let mut cur = id;
+        for _ in 0..8 {
+            match self.store.conversation(&cur).and_then(|c| c.merged_into()) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        cur
+    }
+
+    /// Merges the live `direct` conversations of a pair into one (spec/06
+    /// Section 1.1, rules 3 and 4). Only conversations hosted here are
+    /// tombstoned here; one with a running task waits and is finished when
+    /// that task ends or by [`Homeserver::retry_merges`].
+    pub async fn merge_directs(
+        &self,
+        a: &PrincipalId,
+        b: &PrincipalId,
+    ) -> Result<MergeResult, Error> {
+        let live = self.live_directs(a, b);
+        let mut out = MergeResult::default();
+        let Some(survivor) = live.first() else {
+            return Ok(out);
+        };
+        out.survivor = Some(survivor.id.clone());
+        let mut after = Vec::new();
+        for loser in live.iter().skip(1) {
+            if &loser.id.server_name() != self.server_name() {
+                continue;
+            }
+            if self
+                .tombstone_merged(&loser.id, &survivor.id, &mut after)
+                .await?
+            {
+                out.merged.push(loser.id.clone());
+            } else {
+                out.waiting.push(loser.id.clone());
+            }
+        }
+        self.run_after(after).await;
+        Ok(out)
+    }
+
+    /// Finishes the merges that waited for a task.
+    pub async fn retry_merges(&self) -> Result<Vec<MergeResult>, Error> {
+        let mut out = Vec::new();
+        for m in self.store.merges() {
+            if m.state != MergeState::Waiting {
+                continue;
+            }
+            if let Some((a, b)) = self
+                .store
+                .conversation(&m.conversation)
+                .and_then(|c| c.pair())
+            {
+                out.push(self.merge_directs(&a, &b).await?);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn merge_check(&self, id: &ConversationId) -> Result<(), Error> {
+        if let Some((a, b)) = self.store.conversation(id).and_then(|c| c.pair()) {
+            Box::pin(self.merge_directs(&a, &b)).await?;
+        }
+        Ok(())
+    }
+
+    /// Posts the merge tombstone in a hosted conversation, or records that it waits.
+    async fn tombstone_merged(
+        &self,
+        id: &ConversationId,
+        successor: &ConversationId,
+        after: &mut Vec<After>,
+    ) -> Result<bool, Error> {
+        let Some((creator, _)) = self.store.conversation(id).and_then(|c| c.pair()) else {
+            return Ok(false);
+        };
+        let ev = self.build_event(
+            &creator,
+            id,
+            "hail.conversation.tombstone",
+            json!({ "successor": successor, "reason": "merged" }),
+            None,
+        )?;
+        let _guard = self.seq.lock().await;
+        let Some(mut conv) = self.store.conversation(id) else {
+            return Ok(false);
+        };
+        if conv.tombstone().is_some() {
+            return Ok(conv.merged_into().is_some());
+        }
+        let since_ts = self.store.merge(id).map_or(self.now(), |m| m.since_ts);
+        let mut record = MergeRecord {
+            conversation: id.clone(),
+            successor: successor.clone(),
+            state: MergeState::Waiting,
+            since_ts,
+        };
+        if conv.tasks.values().any(|t| !t.state.is_terminal()) {
+            self.store.put_merge(record);
+            return Ok(false);
+        }
+        self.sequence_into(&mut conv, ev)?;
+        let stored = conv.events.last().expect("just added").clone();
+        self.store.put_conversation(conv);
+        record.state = MergeState::Done;
+        self.store.put_merge(record);
+        self.tell_merged(id, successor);
+        after.push(After::FanOut(id.clone(), vec![stored]));
+        Ok(true)
+    }
+
+    /// True when `ev` ended the last running task of a hosted conversation whose merge waits.
+    fn merge_waits(&self, conv: &Conversation, ev: &Event) -> bool {
+        matches!(ev.event_type(), "hail.task.status" | "hail.task.cancel")
+            && !conv.tasks.values().any(|t| !t.state.is_terminal())
+            && self
+                .store
+                .merge(&conv.id)
+                .is_some_and(|m| m.state == MergeState::Waiting)
+    }
+
     async fn create_direct(
         &self,
         creator: &PrincipalId,
@@ -1271,8 +1482,24 @@ impl Homeserver {
             self.store.put_conversation(conv);
             after.push(After::FanOut(id.clone(), new));
         }
+        after.push(After::Merge(id.clone()));
         self.run_after(after).await;
         Ok(id)
+    }
+
+    /// A grant this server stores, issued here or received.
+    pub fn grant(&self, id: &GrantId) -> Option<GrantRecord> {
+        self.store.grant(id)
+    }
+
+    /// Every conversation hosted or held here.
+    pub fn conversation_ids(&self) -> Vec<ConversationId> {
+        self.store.conversation_ids()
+    }
+
+    /// The merge record of a hosted conversation that loses a merge.
+    pub fn merge_record(&self, id: &ConversationId) -> Option<MergeRecord> {
+        self.store.merge(id)
     }
 
     /// The participant copy or hosted log of a conversation.
@@ -1367,7 +1594,27 @@ impl Homeserver {
             .sender()
             .map_err(|e| fail(ErrorCode::BadEvent, e.to_string()))?;
         let depth = conv.next_depth();
+        if let Some(merged) = conv.merged_into() {
+            return Err(fail(
+                ErrorCode::Forbidden,
+                format!("the conversation was merged into {merged}"),
+            ));
+        }
         match ev.event_type() {
+            "hail.conversation.tombstone" if conv.kind() == Some(ConversationKind::Direct) => {
+                if conv.pair().map(|p| p.0) != Some(sender.clone()) {
+                    return Err(fail(
+                        ErrorCode::Forbidden,
+                        "only the creator tombstones a direct conversation",
+                    ));
+                }
+                if ev.content_str("successor") == Some(conv.id.as_str()) {
+                    return Err(fail(
+                        ErrorCode::BadEvent,
+                        "a conversation cannot succeed itself",
+                    ));
+                }
+            }
             "hail.conversation.create" if depth != 0 => {
                 return Err(fail(
                     ErrorCode::Forbidden,
@@ -1452,6 +1699,9 @@ impl Homeserver {
                     .filter(|_| stored.event_type() == "hail.task.request")
                 {
                     after.push(After::RunTask(conversation.clone(), req.task_id));
+                }
+                if self.merge_waits(&conv, &stored) {
+                    after.push(After::Merge(conversation.clone()));
                 }
                 self.store.put_conversation(conv);
                 after.insert(0, After::FanOut(conversation.clone(), vec![stored]));
@@ -1856,6 +2106,14 @@ impl Homeserver {
         for item in after {
             match item {
                 After::FanOut(conv, events) => self.fan_out(&conv, events).await,
+                After::Merge(conv) => {
+                    if let Err(e) = self.merge_check(&conv).await {
+                        self.failures
+                            .lock()
+                            .expect("failures")
+                            .push(format!("merge {conv}: {e}"));
+                    }
+                }
                 After::RunTask(conv, task) => {
                     if let Err(e) = Box::pin(self.run_task(&conv, &task)).await {
                         self.failures
@@ -1968,7 +2226,7 @@ impl Homeserver {
         if &conv_id.server_name() == self.server_name() {
             self.receive_proposed(origin, value, after).await
         } else {
-            self.receive_sequenced(origin, value).await
+            self.receive_sequenced(origin, value, after).await
         }
     }
 
@@ -2135,6 +2393,9 @@ impl Homeserver {
             after.push(After::FanOut(conv_id.clone(), vec![stored]));
             after.push(After::RunTask(conv_id.clone(), req.task_id));
         } else {
+            if self.merge_waits(&conv, &stored) {
+                after.push(After::Merge(conv_id.clone()));
+            }
             after.push(After::FanOut(conv_id.clone(), vec![stored]));
         }
         self.store.put_conversation(conv);
@@ -2162,6 +2423,7 @@ impl Homeserver {
         &self,
         origin: &ServerName,
         value: &Value,
+        after: &mut Vec<After>,
     ) -> Result<EventId, ErrorBody> {
         let ev = Self::check_shape(value, true)?;
         let conv_id = ev
@@ -2208,8 +2470,16 @@ impl Homeserver {
             }
         }
         self.track_task(&mut conv, &ev);
+        let membership = ev.event_type() == "hail.member";
         conv.events.push(ev);
+        let merged = conv.merged_into();
+        let direct = conv.kind() == Some(ConversationKind::Direct);
         self.store.put_conversation(conv);
+        if let Some(successor) = merged.filter(|_| !membership) {
+            self.tell_merged(&conv_id, &successor);
+        } else if direct && membership {
+            after.push(After::Merge(conv_id.clone()));
+        }
         Ok(id)
     }
 

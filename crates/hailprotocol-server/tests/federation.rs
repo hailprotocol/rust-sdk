@@ -15,8 +15,8 @@ use hailprotocol_core::{
     ServerName, SkillId,
 };
 use hailprotocol_server::{
-    Agent, BlockTarget, Config, Homeserver, MemoryNet, MemoryStore, OwnerAnswer, SkillDef,
-    TaskInput, TaskOutput, router, well_known_router,
+    Agent, BlockTarget, Config, Homeserver, MemoryNet, MemoryStore, MergeHook, MergeResult,
+    MergeState, OwnerAnswer, SkillDef, Store, TaskInput, TaskOutput, router, well_known_router,
 };
 use hailprotocol_signature::{Window, sign_with};
 
@@ -75,6 +75,10 @@ struct World {
 }
 
 fn world() -> World {
+    world_with(Arc::new(MemoryStore::new()), Arc::new(MemoryStore::new()))
+}
+
+fn world_with(ara_store: Arc<dyn Store>, example_store: Arc<dyn Store>) -> World {
     let net = Arc::new(MemoryNet::new());
     let clock = ManualClock::new(T0);
     let http: Arc<dyn Http> = net.clone();
@@ -83,25 +87,13 @@ fn world() -> World {
     let mut ara_config = Config::new(name("ara.ax"), "ara.ax", key("ara.ax", "ed25519:2026a"));
     // The 2025 key retired an hour before the test starts.
     ara_config.old_keys = vec![(key("ara.ax", "ed25519:2025a"), T0 - 3_600_000)];
-    let ara = Homeserver::new(
-        ara_config,
-        Arc::new(MemoryStore::new()),
-        http.clone(),
-        net.clone(),
-        c.clone(),
-    );
+    let ara = Homeserver::new(ara_config, ara_store, http.clone(), net.clone(), c.clone());
     let example_config = Config::new(
         name("example.com"),
         "hail.example.com",
         key("example.com", "ed25519:2026a"),
     );
-    let example = Homeserver::new(
-        example_config,
-        Arc::new(MemoryStore::new()),
-        http,
-        net.clone(),
-        c,
-    );
+    let example = Homeserver::new(example_config, example_store, http, net.clone(), c);
 
     net.serve("ara.ax", "34.64.10.1", router(ara.clone()));
     net.serve(
@@ -1574,4 +1566,394 @@ async fn a_card_read_just_before_a_rename_does_not_hide_the_update() {
         .unwrap();
     assert_eq!(r.handle_changed_ts, second.changed_ts);
     assert_eq!(queue.0.lock().unwrap().len(), 2);
+}
+
+// One direct conversation per pair (spec/06 Section 1.1, spec/08 Section 3).
+
+mod pair {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hailprotocol_core::{GrantId, Opaque};
+    use hailprotocol_server::store::{
+        Conversation, GrantRecord, HandleRename, KnockRecord, MergeRecord, MovedHandle, PeerHandle,
+        Principal,
+    };
+    use serde_json::Value;
+
+    use super::*;
+
+    /// A store that does not find direct conversations by pair for `blind` calls,
+    /// like a server from before draft 5.
+    pub struct OldStore {
+        inner: MemoryStore,
+        pub blind: AtomicUsize,
+    }
+
+    impl OldStore {
+        pub fn new(blind: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryStore::new(),
+                blind: AtomicUsize::new(blind),
+            })
+        }
+    }
+
+    impl Store for OldStore {
+        fn principal(&self, id: &PrincipalId) -> Option<Principal> {
+            self.inner.principal(id)
+        }
+        fn principal_by_handle(&self, h: &Handle) -> Option<Principal> {
+            self.inner.principal_by_handle(h)
+        }
+        fn put_principal(&self, p: Principal) {
+            self.inner.put_principal(p)
+        }
+        fn rename_handle(&self, r: HandleRename) {
+            self.inner.rename_handle(r)
+        }
+        fn moved_handle(&self, h: &Handle) -> Option<MovedHandle> {
+            self.inner.moved_handle(h)
+        }
+        fn peer_handle(&self, p: &PrincipalId) -> Option<PeerHandle> {
+            self.inner.peer_handle(p)
+        }
+        fn put_peer_handle(&self, p: PeerHandle) {
+            self.inner.put_peer_handle(p)
+        }
+        fn knock(&self, id: &Opaque) -> Option<KnockRecord> {
+            self.inner.knock(id)
+        }
+        fn put_knock(&self, k: KnockRecord) {
+            self.inner.put_knock(k)
+        }
+        fn knocks(&self) -> Vec<KnockRecord> {
+            self.inner.knocks()
+        }
+        fn grant(&self, id: &GrantId) -> Option<GrantRecord> {
+            self.inner.grant(id)
+        }
+        fn put_grant(&self, g: GrantRecord) {
+            self.inner.put_grant(g)
+        }
+        fn grants_for_agent(&self, a: &PrincipalId) -> Vec<GrantRecord> {
+            self.inner.grants_for_agent(a)
+        }
+        fn grants_of(&self, p: &PrincipalId) -> Vec<GrantRecord> {
+            self.inner.grants_of(p)
+        }
+        fn conversation(&self, id: &ConversationId) -> Option<Conversation> {
+            self.inner.conversation(id)
+        }
+        fn put_conversation(&self, c: Conversation) {
+            self.inner.put_conversation(c)
+        }
+        fn conversation_ids(&self) -> Vec<ConversationId> {
+            self.inner.conversation_ids()
+        }
+        fn directs_of(&self, a: &PrincipalId, b: &PrincipalId) -> Vec<ConversationId> {
+            if self
+                .blind
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return vec![];
+            }
+            self.inner.directs_of(a, b)
+        }
+        fn merge(&self, c: &ConversationId) -> Option<MergeRecord> {
+            self.inner.merge(c)
+        }
+        fn merges(&self) -> Vec<MergeRecord> {
+            self.inner.merges()
+        }
+        fn put_merge(&self, m: MergeRecord) {
+            self.inner.put_merge(m)
+        }
+        fn transaction(&self, o: &ServerName, id: &str) -> Option<Value> {
+            self.inner.transaction(o, id)
+        }
+        fn put_transaction(&self, o: &ServerName, id: &str, a: Value) {
+            self.inner.put_transaction(o, id, a)
+        }
+    }
+
+    #[derive(Default)]
+    struct Log(Mutex<Vec<(ConversationId, ConversationId)>>);
+    impl MergeHook for Log {
+        fn merged(&self, merged: &ConversationId, successor: &ConversationId) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((merged.clone(), successor.clone()));
+        }
+    }
+    impl Log {
+        fn all(&self) -> Vec<(ConversationId, ConversationId)> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    fn notes() -> Scope {
+        Scope::parse("skill:notes.read").unwrap()
+    }
+
+    /// jeamxn's agent knocks krisamin's agent and krisamin accepts.
+    async fn knock_back(w: &World) -> (Opaque, GrantId, ConversationId) {
+        w.ara
+            .set_contact_policy(&w.krisamin, &w.krisamin_agent, ContactPolicy::Knock, vec![])
+            .unwrap();
+        let sent = w
+            .example
+            .knock(
+                &w.jeamxn_agent,
+                &w.krisamin_agent,
+                "jeamxn wants notes.",
+                vec![notes()],
+            )
+            .await
+            .unwrap();
+        let inbox = w.ara.pending_knocks(&w.krisamin);
+        w.ara
+            .answer_knock(
+                &w.krisamin,
+                &inbox[0].id,
+                OwnerAnswer::accept(Approval::Auto),
+            )
+            .await
+            .unwrap();
+        let status = w
+            .example
+            .client()
+            .knock_status(&name("ara.ax"), &sent.knock_id)
+            .await
+            .unwrap();
+        assert_eq!(status.status, KnockState::Accepted);
+        (
+            sent.knock_id,
+            status.grant_id.unwrap(),
+            status.conversation.unwrap(),
+        )
+    }
+
+    fn tombstone(hs: &Homeserver, conv: &ConversationId) -> Option<Value> {
+        hs.conversation(conv)?
+            .events
+            .iter()
+            .find(|e| e.event_type() == "hail.conversation.tombstone")
+            .map(|e| e.to_value()["content"].clone())
+    }
+
+    #[tokio::test]
+    async fn knock_back_reuses_the_conversation_and_both_grants_stay() {
+        let w = world();
+        let (first_grant, conv) = connect(&w, Approval::Auto).await;
+        w.clock.advance(1000);
+        let (_, back_grant, back) = knock_back(&w).await;
+        assert_eq!(back, conv);
+        assert!(w.example.grant(&first_grant).is_some());
+        let g = w.ara.grant(&back_grant).expect("second grant");
+        assert_eq!(g.grant.grantee, w.jeamxn_agent);
+        w.example
+            .send_text(&w.jeamxn_agent, &conv, "Back on the same line.")
+            .await
+            .unwrap();
+        let last = w
+            .ara
+            .conversation(&conv)
+            .unwrap()
+            .events
+            .last()
+            .unwrap()
+            .to_value();
+        assert_eq!(
+            last["content"]["parts"][0]["text"],
+            "Back on the same line."
+        );
+    }
+
+    #[tokio::test]
+    async fn two_old_conversations_merge_into_the_earlier_one() {
+        let old = OldStore::new(usize::MAX);
+        let w = world_with(old.clone(), Arc::new(MemoryStore::new()));
+        let ara_log = Arc::new(Log::default());
+        let ex_log = Arc::new(Log::default());
+        w.ara.set_merge_hook(ara_log.clone());
+        w.example.set_merge_hook(ex_log.clone());
+        let (first_grant, first) = connect(&w, Approval::Auto).await;
+        w.clock.advance(1000);
+        let (knock_id, back_grant, back) = knock_back(&w).await;
+        assert_ne!(back, first);
+        assert_eq!(back.server_name(), name("ara.ax"));
+        w.example.join(&w.jeamxn_agent, &back).await.unwrap();
+        w.ara
+            .send_text(&w.krisamin_agent, &back, "In the second one.")
+            .await
+            .unwrap();
+
+        old.blind.store(0, Ordering::SeqCst);
+        let r = w
+            .ara
+            .merge_directs(&w.krisamin_agent, &w.jeamxn_agent)
+            .await
+            .unwrap();
+        assert_eq!(
+            r,
+            MergeResult {
+                survivor: Some(first.clone()),
+                merged: vec![back.clone()],
+                waiting: vec![]
+            }
+        );
+        let t = tombstone(&w.example, &back).expect("participant copy has it");
+        assert_eq!(t["successor"], first.as_str());
+        assert_eq!(t["reason"], "merged");
+        assert_eq!(ara_log.all(), vec![(back.clone(), first.clone())]);
+        assert_eq!(ex_log.all(), vec![(back.clone(), first.clone())]);
+        let e = w
+            .ara
+            .send_text(&w.krisamin_agent, &back, "late")
+            .await
+            .unwrap_err();
+        assert_eq!(code(&e), ErrorCode::Forbidden);
+        let e = w
+            .example
+            .send_text(&w.jeamxn_agent, &back, "late")
+            .await
+            .unwrap_err();
+        assert_eq!(code(&e), ErrorCode::Forbidden);
+        let copy = w.example.conversation(&back).unwrap();
+        assert_eq!(
+            copy.events
+                .iter()
+                .filter(|e| e.event_type() == "hail.message")
+                .count(),
+            1
+        );
+        assert!(w.ara.grant(&back_grant).is_some());
+        assert!(w.example.grant(&first_grant).is_some());
+        let status = w
+            .example
+            .client()
+            .knock_status(&name("ara.ax"), &knock_id)
+            .await
+            .unwrap();
+        assert_eq!(status.conversation, Some(first.clone()));
+        let again = w
+            .ara
+            .merge_directs(&w.jeamxn_agent, &w.krisamin_agent)
+            .await
+            .unwrap();
+        assert_eq!(
+            again,
+            MergeResult {
+                survivor: Some(first),
+                merged: vec![],
+                waiting: vec![]
+            }
+        );
+        assert_eq!(ara_log.all().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_merge_waits_for_a_running_task() {
+        let old = OldStore::new(usize::MAX);
+        let w = world_with(Arc::new(MemoryStore::new()), old.clone());
+        let (_, _, back) = knock_back(&w).await;
+        w.example.join(&w.jeamxn_agent, &back).await.unwrap();
+        w.clock.advance(1000);
+        let (later, task_id) = waiting_task(&w, None).await;
+        assert_ne!(later, back);
+
+        old.blind.store(0, Ordering::SeqCst);
+        let r = w
+            .example
+            .merge_directs(&w.jeamxn_agent, &w.krisamin_agent)
+            .await
+            .unwrap();
+        assert_eq!(
+            r,
+            MergeResult {
+                survivor: Some(back.clone()),
+                merged: vec![],
+                waiting: vec![later.clone()]
+            }
+        );
+        assert_eq!(
+            w.example.merge_record(&later).map(|m| m.state),
+            Some(MergeState::Waiting)
+        );
+        assert!(tombstone(&w.ara, &later).is_none());
+
+        w.example.approve_task(&w.jeamxn, &task_id).await.unwrap();
+        assert_eq!(states(&w.ara, &later).last(), Some(&TaskState::Completed));
+        assert_eq!(
+            w.example.merge_record(&later).map(|m| m.state),
+            Some(MergeState::Done)
+        );
+        assert_eq!(
+            tombstone(&w.ara, &later).unwrap()["successor"],
+            back.as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conversation_made_in_a_race_merges_on_its_own() {
+        let old = OldStore::new(0);
+        let w = world_with(Arc::new(MemoryStore::new()), old.clone());
+        let (_, _, back) = knock_back(&w).await;
+        w.example.join(&w.jeamxn_agent, &back).await.unwrap();
+        w.clock.advance(1000);
+        let sent = w
+            .ara
+            .knock(
+                &w.krisamin_agent,
+                &w.jeamxn_agent,
+                "again",
+                vec![skill_scope()],
+            )
+            .await
+            .unwrap();
+        let inbox = w.example.pending_knocks(&w.jeamxn);
+        old.blind.store(1, Ordering::SeqCst);
+        w.example
+            .answer_knock(&w.jeamxn, &inbox[0].id, OwnerAnswer::accept(Approval::Auto))
+            .await
+            .unwrap();
+        let made = w
+            .example
+            .conversation_ids()
+            .into_iter()
+            .find(|c| c.server_name() == name("example.com"))
+            .expect("a second conversation");
+        assert_eq!(
+            w.example.conversation(&made).unwrap().merged_into(),
+            Some(back.clone())
+        );
+        let status = w
+            .ara
+            .client()
+            .knock_status(&name("example.com"), &sent.knock_id)
+            .await
+            .unwrap();
+        assert_eq!(status.conversation, Some(back));
+    }
+
+    #[tokio::test]
+    async fn only_the_creator_tombstones_a_direct_conversation() {
+        let w = world();
+        let (_, conv) = connect(&w, Approval::Auto).await;
+        let e = w
+            .ara
+            .send_event(
+                &w.krisamin_agent,
+                &conv,
+                "hail.conversation.tombstone",
+                serde_json::json!({ "successor": "!~01M95SJ22CCRV4T91Z5ACM02MZ:ara.ax", "reason": "merged" }),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&e), ErrorCode::Forbidden);
+    }
 }
