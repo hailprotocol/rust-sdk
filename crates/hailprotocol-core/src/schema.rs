@@ -886,8 +886,19 @@ pub fn handle_update(v: &Value, p: &str) -> Check {
 /// `resolve.json`.
 pub fn resolve(v: &Value, p: &str) -> Check {
     let m = object(v, p)?;
-    required(m, p, &["handle", "principalId", "kind", "cardUrl"])?;
+    required(
+        m,
+        p,
+        &[
+            "handle",
+            "handleChangedTs",
+            "principalId",
+            "kind",
+            "cardUrl",
+        ],
+    )?;
     handle(&m["handle"], &at(p, "handle"))?;
+    ts(&m["handleChangedTs"], &at(p, "handleChangedTs"))?;
     principal(&m["principalId"], &at(p, "principalId"))?;
     one_of(&m["kind"], &at(p, "kind"), &["person", "agent", "service"])?;
     string_with(&m["cardUrl"], &at(p, "cardUrl"), "an https URL", |s| {
@@ -974,8 +985,15 @@ pub fn card_extension(v: &Value, p: &str) -> Check {
     required(
         params,
         &pp,
-        &["principalId", "handle", "kind", "contactPolicy"],
+        &[
+            "principalId",
+            "handle",
+            "handleChangedTs",
+            "kind",
+            "contactPolicy",
+        ],
     )?;
+    ts(&params["handleChangedTs"], &at(&pp, "handleChangedTs"))?;
     principal(&params["principalId"], &at(&pp, "principalId"))?;
     handle(&params["handle"], &at(&pp, "handle"))?;
     one_of(

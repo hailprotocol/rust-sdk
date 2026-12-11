@@ -1491,6 +1491,7 @@ async fn a_moved_answer_pointing_to_another_server_or_another_principal_is_refus
                     StatusCode::OK,
                     serde_json::json!({
                         "handle": "@taken:other.example.com",
+                        "handleChangedTs": 1,
                         "principalId": krisamin,
                         "kind": "person",
                         "cardUrl": "https://ara.ax/x"
@@ -1530,4 +1531,47 @@ async fn a_moved_answer_pointing_to_another_server_or_another_principal_is_refus
         matches!(taken, hailprotocol_client::ClientError::BadAnswer(_)),
         "{taken}"
     );
+}
+
+#[tokio::test]
+async fn a_card_read_just_before_a_rename_does_not_hide_the_update() {
+    let w = world();
+    let queue = Arc::new(Queue::default());
+    w.ara.set_handle_outbox(queue.clone());
+    connect(&w, Approval::Auto).await;
+    // example.com misses the first rename and catches up from the card.
+    let first = w
+        .ara
+        .rename_handle(&w.krisamin_agent, "krisamin.helper")
+        .await
+        .unwrap();
+    w.clock.advance(5000);
+    let (_, params) = w.example.peer_card(&w.krisamin_agent).await.unwrap();
+    assert_eq!(
+        (params.handle.clone(), params.handle_changed_ts),
+        (h(NEW), first.changed_ts)
+    );
+    assert_eq!(w.example.handle_of(&w.krisamin_agent), Some(h(NEW)));
+    // The next rename has a time of ara.ax no later than when example.com
+    // read the card, and still wins.
+    let second = w
+        .ara
+        .rename_handle(&w.krisamin_agent, "krisamin.third")
+        .await
+        .unwrap();
+    w.ara
+        .deliver_handle_now(&name("example.com"), &second)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.example.handle_of(&w.krisamin_agent),
+        Some(h("@krisamin.third:ara.ax"))
+    );
+    let r = w
+        .example
+        .resolve_handle(&h("@krisamin.third:ara.ax"))
+        .await
+        .unwrap();
+    assert_eq!(r.handle_changed_ts, second.changed_ts);
+    assert_eq!(queue.0.lock().unwrap().len(), 2);
 }

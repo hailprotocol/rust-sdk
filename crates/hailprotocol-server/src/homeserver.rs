@@ -654,7 +654,7 @@ impl Homeserver {
         principal: &PrincipalId,
     ) -> Result<(AgentCard, HailParams), ClientError> {
         let (card, params) = self.client.card(principal).await?;
-        self.learn_handle(principal, &params.handle, self.now());
+        self.learn_handle(principal, &params.handle, params.handle_changed_ts);
         Ok((card, params))
     }
 
@@ -662,7 +662,11 @@ impl Homeserver {
     /// for the principal it names (spec/02 Section 3, rule 8).
     pub async fn resolve_handle(&self, handle: &Handle) -> Result<Resolve, ClientError> {
         let answer = self.client.resolve(handle).await?;
-        self.learn_handle(&answer.principal_id, &answer.handle, self.now());
+        self.learn_handle(
+            &answer.principal_id,
+            &answer.handle,
+            answer.handle_changed_ts,
+        );
         Ok(answer)
     }
 
@@ -821,7 +825,7 @@ impl Homeserver {
             return Ok(o.clone());
         }
         let (_, params) = self.client.card(p).await?;
-        self.learn_handle(p, &params.handle, self.now());
+        self.learn_handle(p, &params.handle, params.handle_changed_ts);
         let owner = match params.kind {
             PrincipalKind::Agent => params.owner,
             _ => None,
@@ -862,6 +866,7 @@ impl Homeserver {
         }
         Ok(Resolve {
             handle: p.handle.clone(),
+            handle_changed_ts: p.handle_changed_ts,
             principal_id: p.id.clone(),
             kind: p.kind,
             card_url: format!(
@@ -878,6 +883,7 @@ impl Homeserver {
         let ext = CardExtension::new(HailParams {
             principal_id: p.id.clone(),
             handle: p.handle.clone(),
+            handle_changed_ts: p.handle_changed_ts,
             kind: p.kind,
             owner: p.owner.clone(),
             contact_policy: p.contact_policy,

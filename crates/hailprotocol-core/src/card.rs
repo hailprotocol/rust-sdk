@@ -19,6 +19,8 @@ pub struct HailParams {
     pub principal_id: PrincipalId,
     /// Current handle.
     pub handle: Handle,
+    /// When the principal got `handle`, by its homeserver clock (spec/10 Section 1).
+    pub handle_changed_ts: u64,
     /// Kind.
     pub kind: PrincipalKind,
     /// Owner, required for agents.

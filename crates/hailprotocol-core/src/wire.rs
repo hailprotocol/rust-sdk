@@ -95,6 +95,8 @@ pub enum ContactPolicy {
 pub struct Resolve {
     /// The handle asked for.
     pub handle: Handle,
+    /// When the principal got `handle`, by its homeserver clock.
+    pub handle_changed_ts: u64,
     /// Permanent ID.
     pub principal_id: PrincipalId,
     /// Kind.
