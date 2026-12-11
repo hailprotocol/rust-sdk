@@ -1956,4 +1956,54 @@ mod pair {
             .unwrap_err();
         assert_eq!(code(&e), ErrorCode::Forbidden);
     }
+
+    #[tokio::test]
+    async fn a_performer_that_does_not_host_checks_the_grant_and_runs_the_task() {
+        let w = world();
+        let (_, conv) = connect(&w, Approval::Auto).await;
+        w.ara.set_agent(&w.krisamin_agent, Arc::new(Scheduler));
+        let (_, back_grant, back) = knock_back(&w).await;
+        assert_eq!(back, conv);
+        assert_eq!(conv.server_name(), name("example.com"));
+        let (ok, sent) = w
+            .example
+            .request_task(
+                &w.jeamxn_agent,
+                &conv,
+                &SkillId::parse("notes.read").unwrap(),
+                vec![Part::text("Monday")],
+                Some(back_grant),
+                None,
+                None,
+            )
+            .await;
+        sent.unwrap();
+        let mine: Vec<TaskState> = statuses(&w.example, &conv)
+            .into_iter()
+            .filter(|s| s.task_id == ok)
+            .map(|s| s.state)
+            .collect();
+        assert_eq!(mine, vec![TaskState::Working, TaskState::Completed]);
+
+        let (no, sent) = w
+            .example
+            .request_task(
+                &w.jeamxn_agent,
+                &conv,
+                &SkillId::parse("files.delete").unwrap(),
+                vec![Part::text("all")],
+                None,
+                None,
+                None,
+            )
+            .await;
+        sent.unwrap();
+        let rejected: Vec<TaskStatus> = statuses(&w.example, &conv)
+            .into_iter()
+            .filter(|s| s.task_id == no)
+            .collect();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].state, TaskState::Rejected);
+        assert!(format!("{:?}", rejected[0].message).contains("HAIL_GRANT_REQUIRED"));
+    }
 }

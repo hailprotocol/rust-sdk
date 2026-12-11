@@ -224,6 +224,7 @@ enum After {
     FanOut(ConversationId, Vec<Event>),
     RunTask(ConversationId, TaskId),
     Merge(ConversationId),
+    PerformHere(ConversationId, TaskId),
 }
 
 /// A Hail homeserver.
@@ -1987,6 +1988,86 @@ impl Homeserver {
         Ok(())
     }
 
+    /// A task for a local agent asked in a conversation hosted elsewhere: this
+    /// server is the performer's homeserver, so it runs access control here
+    /// (spec/07 Section 1, rule 2). A request that fails it ends with
+    /// `TASK_STATE_REJECTED`; a blocked sender gets nothing.
+    async fn perform_here(&self, conv_id: &ConversationId, task_id: &TaskId) -> Result<(), Error> {
+        let Some(conv) = self.store.conversation(conv_id) else {
+            return Ok(());
+        };
+        let Some(task) = conv.tasks.get(task_id).cloned() else {
+            return Ok(());
+        };
+        if task.state.is_terminal() {
+            return Ok(());
+        }
+        let ev = task.request.clone();
+        let sender = task.requester.clone();
+        let on_behalf = ev.on_behalf_of().ok().flatten();
+        let performer = task.performer.clone();
+        if self.is_blocked(&performer, &sender, on_behalf.as_ref()) {
+            return Ok(());
+        }
+        let target = self.store.principal(&performer);
+        let mut problem: Option<String> = None;
+        if target.as_ref().is_some_and(|p| {
+            p.contact_policy == ContactPolicy::Owner && p.owner.as_ref() != on_behalf.as_ref()
+        }) {
+            problem = Some("HAIL_NOT_FOUND: no such agent".into());
+        }
+        let req = content::from_event::<TaskRequest>(&ev).ok_or_else(not_found)?;
+        let public = target.as_ref().is_some_and(|p| {
+            p.contact_policy == ContactPolicy::Open && p.public_skills.contains(&req.skill)
+        });
+        let grant = self.find_grant(
+            &performer,
+            &sender,
+            on_behalf.as_ref(),
+            &req.skill,
+            req.grant_id.as_ref(),
+        );
+        if problem.is_none() && grant.is_none() && !public {
+            problem = Some(format!(
+                "HAIL_GRANT_REQUIRED: No grant covers skill:{}",
+                req.skill
+            ));
+        }
+        if problem.is_none()
+            && let Some(Err(e)) = ev.chain().ok().flatten().map(|c| c.check())
+        {
+            problem = Some(format!("HAIL_CHAIN_TOO_DEEP: {e}"));
+        }
+        if let Some(message) = problem {
+            let status = TaskStatus {
+                task_id: task_id.clone(),
+                state: TaskState::Rejected,
+                reason: None,
+                message: Some(vec![Part::text(message)]),
+                extra: Map::new(),
+            };
+            self.send_event(
+                &performer,
+                conv_id,
+                "hail.task.status",
+                content::to_content(&status),
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+        if let Some(g) = grant {
+            let _guard = self.seq.lock().await;
+            if let Some(mut c) = self.store.conversation(conv_id)
+                && let Some(t) = c.tasks.get_mut(task_id)
+            {
+                t.grant_id = Some(g.grant.grant_id);
+                self.store.put_conversation(c);
+            }
+        }
+        self.run_task(conv_id, task_id).await
+    }
+
     async fn run_task(&self, conv_id: &ConversationId, task_id: &TaskId) -> Result<(), Error> {
         let conv = self.store.conversation(conv_id).ok_or_else(not_found)?;
         let task = conv.tasks.get(task_id).cloned().ok_or_else(not_found)?;
@@ -2112,6 +2193,14 @@ impl Homeserver {
                             .lock()
                             .expect("failures")
                             .push(format!("merge {conv}: {e}"));
+                    }
+                }
+                After::PerformHere(conv, task) => {
+                    if let Err(e) = Box::pin(self.perform_here(&conv, &task)).await {
+                        self.failures
+                            .lock()
+                            .expect("failures")
+                            .push(format!("task {task}: {e}"));
                     }
                 }
                 After::RunTask(conv, task) => {
@@ -2471,6 +2560,10 @@ impl Homeserver {
         }
         self.track_task(&mut conv, &ev);
         let membership = ev.event_type() == "hail.member";
+        let here = content::from_event::<TaskRequest>(&ev)
+            .filter(|_| ev.event_type() == "hail.task.request")
+            .and_then(|r| conv.tasks.get(&r.task_id).cloned())
+            .filter(|t| self.is_local(&t.performer) && !self.is_local(&t.requester));
         conv.events.push(ev);
         let merged = conv.merged_into();
         let direct = conv.kind() == Some(ConversationKind::Direct);
@@ -2479,6 +2572,9 @@ impl Homeserver {
             self.tell_merged(&conv_id, &successor);
         } else if direct && membership {
             after.push(After::Merge(conv_id.clone()));
+        }
+        if let Some(t) = here {
+            after.push(After::PerformHere(conv_id.clone(), t.id));
         }
         Ok(id)
     }
